@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from opentaxii.taxii2.entities import Collection
 from opentaxii.taxii2.utils import taxii2_datetimeformat
 from tests.taxii2.utils import (
     ADD_OBJECTS_MOCK,
@@ -1258,6 +1259,149 @@ def test_objects(
         content = response.data
     if expected_content != SKIP:
         assert content == expected_content
+
+
+@pytest.mark.parametrize(
+    "db_collections",
+    [(Collection(uuid4(), API_ROOTS[0].id, "Notes", "", None, True, True),)],
+    indirect=True,
+)
+@pytest.mark.parametrize("enforce_references", [False, True], ids=["default", "strict"])
+@pytest.mark.parametrize(
+    ("stix_fields", "missing_references"),
+    [
+        pytest.param({}, ["object_refs"], id="omitted-refs"),
+        pytest.param({"object_refs": None}, ["object_refs"], id="null-refs"),
+        pytest.param({"object_refs": []}, ["object_refs"], id="empty-refs"),
+        pytest.param(
+            {"object_refs": ["identity--f431f809-377b-45e0-aa1c-6a4751cae5ff"]},
+            [],
+            id="valid-refs",
+        ),
+        pytest.param(
+            {"type": "relationship", "relationship_type": "related-to"},
+            ["source_ref", "target_ref"],
+            id="relationship-refs",
+        ),
+        pytest.param(
+            {"type": "grouping", "context": "suspicious-activity"},
+            ["object_refs"],
+            id="grouping-refs",
+        ),
+        pytest.param({"type": "sighting"}, ["sighting_of_ref"], id="sighting-ref"),
+        pytest.param(
+            {"type": "network-traffic", "protocols": ["tcp"]},
+            ["dst_ref", "src_ref"],
+            id="network-traffic-refs",
+        ),
+        pytest.param(
+            {
+                "type": "observed-data",
+                "first_observed": "2024-01-01T00:00:00Z",
+                "last_observed": "2024-01-01T00:00:00Z",
+                "number_observed": 1,
+            },
+            ["object_refs"],
+            id="observed-data-refs",
+        ),
+        pytest.param({"content": None}, None, id="missing-content"),
+        pytest.param({"id": None}, None, id="missing-id"),
+        pytest.param({"object_refs": ["invalid"]}, None, id="invalid-ref"),
+        pytest.param(
+            {"type": "artifact"}, None, id="missing-nonreference-alternatives"
+        ),
+        pytest.param(
+            {
+                "granular_markings": [
+                    {
+                        "marking_ref": "marking-definition--f431f809-377b-45e0-aa1c-6a4751cae5ff",
+                        "selectors": ["object_refs.[0]"],
+                    }
+                ]
+            },
+            None,
+            id="selector-for-absent-ref",
+        ),
+        pytest.param(
+            {"modified": "2024-01-01T00:00:00Z"}, None, id="invalid-taxii-version"
+        ),
+    ],
+)
+def test_add_objects_with_required_references(
+    client,
+    db_collections,
+    caplog,
+    monkeypatch,
+    stix_fields,
+    missing_references,
+    enforce_references,
+):
+    if enforce_references:
+        monkeypatch.setitem(
+            client.application.taxii_server.servers.taxii2.config,
+            "enforce_required_references",
+            True,
+        )
+    (collection,) = db_collections
+    url = f"/taxii2/{collection.api_root_id}/collections/{collection.id}/objects/"
+    media_type = "application/taxii+json;version=2.1"
+    headers = {"Accept": media_type}
+    timestamp = "2024-01-01T00:00:00.000Z"
+    subject = {
+        "type": "identity",
+        "spec_version": "2.1",
+        "id": "identity--f431f809-377b-45e0-aa1c-6a4751cae5ff",
+        "created": timestamp,
+        "modified": timestamp,
+        "name": "Example organization",
+    }
+    stix_type = stix_fields.get("type", "note")
+    stix_object = {
+        "type": stix_type,
+        "spec_version": "2.1",
+        "id": f"{stix_type}--{uuid4()}",
+    }
+    if stix_type not in {"artifact", "network-traffic"}:
+        stix_object.update(created=timestamp, modified=timestamp)
+    if stix_type == "note":
+        stix_object["content"] = "Context for the example organization"
+    stix_object.update(stix_fields)
+    response = client.post(
+        url,
+        headers=headers,
+        content_type=media_type,
+        json={"objects": [subject, stix_object]},
+    )
+    rejected = missing_references is None or (missing_references and enforce_references)
+    expected_status = 400 if rejected else 202
+    assert response.status_code == expected_status
+    warnings = [
+        record.msg
+        for record in caplog.records
+        if record.name == "opentaxii.taxii2.validation"
+        and record.levelname == "WARNING"
+    ]
+    if missing_references and not enforce_references:
+        (warning,) = warnings
+        assert warning["event"] == "taxii2.stix.missing_references"
+        assert warning["stix_id"] == stix_object["id"]
+        assert warning["stix_type"] == stix_type
+        assert warning["properties"] == missing_references
+    else:
+        assert not warnings
+
+    retrieval = client.get(url, headers=headers)
+    assert retrieval.status_code == 200
+    result = retrieval.get_json()
+    if expected_status == 202:
+        assert response.get_json()["success_count"] == 2
+        assert response.get_json()["failure_count"] == 0
+        assert {obj["id"]: obj for obj in result["objects"]} == {
+            subject["id"]: subject,
+            stix_object["id"]: stix_object,
+        }
+    else:
+        assert result == {}
 
 
 @pytest.mark.parametrize("is_public", [True, False])

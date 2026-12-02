@@ -2,24 +2,114 @@
 
 import datetime
 import json
+from copy import copy
+from functools import partial
 from typing import Mapping, Union
 
+import structlog
 from marshmallow import Schema, fields
 from marshmallow.validate import Range
 from stix2 import parse
-from stix2.exceptions import STIXError
+from stix2.exceptions import (
+    AtLeastOnePropertyError,
+    MissingPropertiesError,
+    MutuallyExclusivePropertiesError,
+    STIXError,
+)
+from stix2.properties import ListProperty, ObjectReferenceProperty, ReferenceProperty
 
 from opentaxii.persistence.api import OpenTAXII2PersistenceAPI
 from opentaxii.taxii2.exceptions import ValidationError
-from opentaxii.taxii2.utils import DATETIMEFORMAT
+from opentaxii.taxii2.utils import DATETIMEFORMAT, get_object_version
+
+log = structlog.get_logger(__name__)
 
 
-def validate_envelope(json_data: Union[str, bytes], allow_custom: bool = False) -> None:
+def _is_reference(property_definition) -> bool:
+    if isinstance(property_definition, ListProperty):
+        property_definition = property_definition.contained
+    return isinstance(property_definition, (ReferenceProperty, ObjectReferenceProperty))
+
+
+def _validate_with_missing_references(item, allow_custom, error) -> None:
+    stix_class = error.cls
+    if (
+        not isinstance(item, dict)
+        or getattr(stix_class, "_type", None) != item.get("type")
+        or not item.get("id")
+        or not item.get("spec_version")
+    ):
+        raise error
+
+    properties = stix_class._properties.copy()
+    missing_references: set[str] = set()
+    if isinstance(error, MissingPropertiesError):
+        for name in error.properties:
+            if not _is_reference(properties.get(name)) or item.get(name) not in (
+                None,
+                [],
+            ):
+                raise error
+            properties[name] = copy(properties[name])
+            properties[name].required = False
+            missing_references.add(name)
+
+    # Keep the original STIX class so its constructor and constraints run as usual.
+    # These overrides belong to a throwaway instance and never change stix2's registry.
+    stix_object = stix_class.__new__(stix_class)
+    stix_object._properties = properties
+
+    def check_reference_alternatives(check, property_names=None, *args):
+        try:
+            check(property_names, *args)
+        except (AtLeastOnePropertyError, MutuallyExclusivePropertiesError):
+            if property_names is None or any(
+                name in stix_object for name in property_names
+            ):
+                raise
+            references = {
+                name for name in property_names if _is_reference(properties.get(name))
+            }
+            if not references:
+                raise
+            missing_references.update(references)
+
+    stix_object._check_at_least_one_property = partial(
+        check_reference_alternatives, stix_object._check_at_least_one_property
+    )
+    stix_object._check_mutually_exclusive_properties = partial(
+        check_reference_alternatives, stix_object._check_mutually_exclusive_properties
+    )
+    try:
+        stix_class.__init__(
+            stix_object, allow_custom=allow_custom, interoperability=False, **item
+        )
+        get_object_version(item)
+    except (TypeError, ValueError) as validation_error:
+        raise STIXError(str(validation_error)) from validation_error
+    if not missing_references:
+        raise error
+
+    log.warning(
+        "taxii2.stix.missing_references",
+        stix_id=item["id"],
+        stix_type=item["type"],
+        properties=sorted(missing_references),
+    )
+
+
+def validate_envelope(
+    json_data: Union[str, bytes],
+    allow_custom: bool = False,
+    *,
+    enforce_required_references: bool = False,
+) -> None:
     """
     Validate if ``json_data`` is a valid taxii2 envelope.
 
     :param json_data: the data to check
     :param allow_custom: if true, allow non-standard stix types
+    :param enforce_required_references: if true, reject missing STIX references
     """
     if not json_data:
         raise ValidationError("No data")
@@ -31,7 +121,16 @@ def validate_envelope(json_data: Union[str, bytes], allow_custom: bool = False) 
         raise ValidationError("No objects")
     for item in data["objects"]:
         try:
-            parse(item, allow_custom)
+            try:
+                parse(item, allow_custom)
+            except (
+                MissingPropertiesError,
+                AtLeastOnePropertyError,
+                MutuallyExclusivePropertiesError,
+            ) as error:
+                if enforce_required_references:
+                    raise
+                _validate_with_missing_references(item, allow_custom, error)
         except STIXError as e:
             raise ValidationError(
                 f"Invalid stix object: {json.dumps(item)}; {str(e)}"

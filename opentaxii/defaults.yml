@@ -34,6 +34,7 @@ taxii2:
   title: "TAXII2 Server"
   public_discovery: true
   max_content_length: 209715200
+  enforce_required_references: false
 
 logging:
   opentaxii: info
