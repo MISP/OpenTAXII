@@ -96,6 +96,7 @@ DEFAULT_TAXII2_VALUES = {
     "title": "TAXII2 Server",
     "public_discovery": True,
     "max_content_length": 209715200,
+    "enforce_required_references": False,
 }
 TAXII1_VALUES = {
     "persistence_api": {
@@ -227,6 +228,7 @@ COMBINED_ENVVARS = {
         "OPENTAXII__TAXII2__PERSISTENCE_API__OTHER": "2",
         "OPENTAXII__TAXII2__MAX_CONTENT_LENGTH": "1024",
         "OPENTAXII__TAXII2__ALLOW_CUSTOM_PROPERTIES": "true",
+        "OPENTAXII__TAXII2__ENFORCE_REQUIRED_REFERENCES": "true",
     },
     "expected": {
         "taxii1": {"persistence_api": {"class": "something.Else", "other": 1}},
@@ -234,6 +236,7 @@ COMBINED_ENVVARS = {
             "persistence_api": {"class": "something.Else2", "other": 2},
             "max_content_length": 1024,
             "allow_custom_properties": True,
+            "enforce_required_references": True,
         },
     },
 }
