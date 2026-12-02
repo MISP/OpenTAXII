@@ -777,7 +777,11 @@ class TAXII2Server(BaseTAXIIServer):
 
     def objects_post_handler(self, api_root_id: uuid.UUID, collection_id_or_alias: str):
         validate_envelope(
-            request.data, allow_custom=self.config.get("allow_custom_properties", True)
+            request.data,
+            allow_custom=self.config.get("allow_custom_properties", True),
+            enforce_required_references=self.config.get(
+                "enforce_required_references", False
+            ),
         )
         try:
             job = self.persistence.add_objects(

@@ -137,6 +137,8 @@ You can make HTTP requests directly to the server. The discovery endpoint is at 
 
 Then, the other endpoints are the ones provided by the [TAXII 2.1 specs](https://docs.oasis-open.org/cti/taxii/v2.1/csprd02/taxii-v2.1-csprd02.html#_Toc16526015).
 
+By default, OpenTAXII accepts otherwise valid STIX objects with missing required references, such as a Note with no `object_refs` or a Relationship with no `target_ref`. It stores the object as submitted and logs `taxii2.stix.missing_references` at warning level with the object's ID, type, and missing reference fields. Set `taxii2.enforce_required_references: true` in [the server configuration](../installation/configuration.qmd#properties) to reject these requests with HTTP 400.
+
 ### Python
 
 ``` python
