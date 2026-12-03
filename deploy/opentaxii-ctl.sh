@@ -1797,7 +1797,7 @@ http_hint() {
                         echo "TLS check failed: set REMOTE_CA to the CA certificate of the remote server (REMOTE_INSECURE=yes skips the check, for tests only)"
                     fi ;;
                 *"imed out"* | *"imeout"*)
-                    echo "no answer in time: a firewall or proxy in between, or raise HTTP_TIMEOUT for big pages" ;;
+                    echo "no answer in time: the server needs too long for this page (ask for smaller pages with --limit, or raise HTTP_TIMEOUT), or a firewall or proxy in between" ;;
                 *"roxy"*)
                     echo "proxy problem: check the https_proxy and no_proxy environment variables" ;;
             esac ;;
@@ -1818,6 +1818,12 @@ http_hint() {
         413) echo "request too big: lower PUSH_BATCH or PAGE_LIMIT (--limit), or raise MAX_CONTENT_LENGTH and the proxy body size limit" ;;
         415) echo "the server refused 'Content-Type: $TAXII_MT'" ;;
         422) echo "the server could not process the objects: see the message above" ;;
+        502 | 503 | 504)
+            if [[ $side == local ]]; then
+                echo "a proxy in front of the local server gave up waiting (HTTP $HTTP_CODE): '$0 logs' shows whether gunicorn hit TIMEOUT; smaller pages (--limit, --batch for push) help"
+            else
+                echo "a proxy in front of the remote TAXII server gave up waiting for it (HTTP $HTTP_CODE): ask for smaller pages with --limit (--batch for push), or retry later"
+            fi ;;
         5??)
             if [[ $side == local ]]; then
                 echo "server error: '$0 logs' shows the Python traceback"
