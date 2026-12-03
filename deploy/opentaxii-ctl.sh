@@ -2997,7 +2997,7 @@ plan_watermark() {
     WM_KEY="source=${COLLECTION_URL[$src]}"$'\n'"destination=${COLLECTION_URL[$dst]}"
     while IFS= read -r m; do
         if [[ -n $m ]]; then WM_KEY+=$'\n'"match=$m"; fi
-    done < <(printf '%s\n' "${PULL_MATCH[@]}" | sort)
+    done < <(printf '%s\n' "${PULL_MATCH[@]}" | LC_ALL=C sort)
     WM_FILE=$(state_file watermark "$WM_KEY")
     WM_SAVED=""
     if [[ -f $WM_FILE ]]; then
