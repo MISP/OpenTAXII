@@ -3,7 +3,9 @@
 # Copy to opentaxii-ctl.conf next to opentaxii-ctl.sh (or pass -c FILE) and
 # edit. Shell syntax: KEY=value, no spaces around '='. Quote values that hold
 # spaces or $ ` " \ with single quotes: LOCAL_PASSWORD='p@ss $word'.
-# Settings left out keep the default shown here.
+# Settings left out keep the default shown here, except four placeholders to
+# replace: DOMAIN (default localhost), LOCAL_PASSWORD, REMOTE_URL and
+# REMOTE_TOKEN (default empty).
 #
 # "opentaxii-ctl.sh config" prints the values the script uses.
 
@@ -32,7 +34,7 @@ DATA_DIR=/var/lib/opentaxii     # SQLite databases
 SERVICE_NAME=opentaxii
 SERVICE_USER=opentaxii
 
-# Public name of the server: certificate and opentaxii.yml.
+# Public name of the server: certificate and opentaxii.yml. Default: localhost.
 DOMAIN=taxii.example.org
 
 # 127.0.0.1: reachable from this machine only. 0.0.0.0 for a reverse proxy.
