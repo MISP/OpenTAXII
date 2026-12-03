@@ -549,7 +549,9 @@ class PullOptions:
         --limit. Raises UsageError."""
         options = cls(
             limit=page_limit if args.limit is None else args.limit,
-            next=args.next or "",
+            # A token copied from a request URL is percent-encoded (= as %3D):
+            # decode it, or the request would encode it a second time.
+            next=urllib.parse.unquote(args.next or ""),
             match=list(args.match),
             strict=args.strict,
             full=getattr(args, "full", False),

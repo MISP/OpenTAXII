@@ -2897,6 +2897,11 @@ parse_pull_options() {
             || usage_error "--added-after needs a timestamp such as 2026-01-31T00:00:00Z"
     fi
     if (( PULL_FULL )) && [[ -n $PULL_ADDED_AFTER ]]; then usage_error "--full and --added-after exclude each other"; fi
+    # A token copied from a request URL is percent-encoded (= as %3D): decode
+    # it, or the request would encode it a second time.
+    if [[ $PULL_NEXT =~ %[0-9A-Fa-f]{2} ]]; then
+        PULL_NEXT=$("$PYTHON" -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$PULL_NEXT")
+    fi
 }
 
 # client_pull_args: copy/pull options for client.py, in CLIENT_ARGS.
