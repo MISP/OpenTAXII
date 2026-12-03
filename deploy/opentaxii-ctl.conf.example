@@ -116,7 +116,9 @@ REMOTE_INSECURE=no              # yes skips TLS verification: tests only
 
 PAGE_LIMIT=                     # objects per page when reading; empty: server default
 PUSH_BATCH=500                  # objects per request for "push FILE"
-HTTP_TIMEOUT=300                # seconds per HTTP request
+# Seconds per HTTP request. A page with no answer in time (or HTTP 504) is
+# asked for again after 30 seconds, up to 3 times.
+HTTP_TIMEOUT=300
 # yes: sync and copy leave out the objects the destination refused in an
 # earlier run (same id and version) instead of sending them again.
 # --skip-refused and --retry-refused override it for one run.

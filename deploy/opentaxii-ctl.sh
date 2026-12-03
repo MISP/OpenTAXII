@@ -18,6 +18,12 @@ set -Eeuo pipefail
 
 readonly CTL_VERSION=0.1.0
 readonly TAXII_MT='application/taxii+json;version=2.1'
+# A page with no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, is asked
+# for again (same 'next' token, same limit) after PAGE_RETRY_PAUSE seconds, up
+# to PAGE_RETRIES times. Such timeouts come and go: a request the server lost,
+# or a kept-alive connection a firewall dropped.
+readonly PAGE_RETRIES=3
+readonly PAGE_RETRY_PAUSE=30
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SCRIPT_PATH
 readonly SCRIPT_DIR=${SCRIPT_PATH%/*}
@@ -1087,6 +1093,10 @@ SEP = "\x1f"
 CONFIG = {}
 EVENTS = False
 LAST = {}
+SESSIONS = []
+# See PAGE_RETRIES in the script.
+PAGE_RETRIES = 3
+PAGE_RETRY_PAUSE = 30
 # Characters of match[id] values per manifest request: gunicorn refuses
 # request lines over 4094 bytes.
 PRECHECK_URL_BUDGET = 3000
@@ -1180,6 +1190,7 @@ def client_for(side):
         urllib3.disable_warnings()
         client.session.verify = False
     client.session.hooks["response"].append(remember)
+    SESSIONS.append(client.session)
     return client
 
 
@@ -1355,6 +1366,16 @@ class Target:
         emit("WARN", f"{label}: {self.side} accepted {accepted}, refused {refused} (saved to {self.rejects})")
 
 
+def timed_out(exc):
+    """How EXC says the server did not answer in time (PAGE_RETRIES), or ""."""
+    if isinstance(exc, requests.ReadTimeout):
+        return f"no answer within {CONFIG['timeout']}s"
+    response = getattr(exc, "response", None)
+    if isinstance(exc, requests.HTTPError) and response is not None and response.status_code == 504:
+        return "HTTP 504 (gateway timeout)"
+    return ""
+
+
 def pull(args, target, out, stats):
     op_url = f"{args.src_root}collections/{args.src_collection}/objects/"
     root = api_root(args.src, args.src_root, f"connect to {args.src}")
@@ -1362,13 +1383,16 @@ def pull(args, target, out, stats):
     for item in args.match:
         field, _, value = item.partition("=")
         match.setdefault(field, []).append(value)
-    # The script passes --added-after normalised by taxii.py stamp: the
-    # exact form misp-cabby accepts.
-    filters = {"limit": args.limit, "match": match or None, "next_token": args.next,
-               "added_after": args.added_after or None}
-    pages = root.object_pages(args.src_collection, **filters)
+
+    def object_pages(token):
+        # The script passes --added-after normalised by taxii.py stamp: the
+        # exact form misp-cabby accepts.
+        return root.object_pages(args.src_collection, limit=args.limit, match=match or None,
+                                 next_token=token, added_after=args.added_after or None)
+
     token = args.next
-    number = 0
+    pages = object_pages(token)
+    number = retries = 0
     warned = False
     complete = False
     newest = first_date = None
@@ -1381,8 +1405,21 @@ def pull(args, target, out, stats):
             complete = True
             break
         except FAILURES as exc:
+            why = timed_out(exc)
+            # Without a 'next' token, only the first page can be asked for again.
+            if why and retries < PAGE_RETRIES and (token or not number):
+                retries += 1
+                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again in {PAGE_RETRY_PAUSE}s "
+                             f"({retries}/{PAGE_RETRIES})")
+                time.sleep(PAGE_RETRY_PAUSE)
+                # On new connections: the timeout may come from a dead kept-alive one.
+                for session in SESSIONS:
+                    session.close()
+                pages = object_pages(token)
+                continue
             fail(exc, args.src, f"page {number + 1}: read from {args.src}", "GET", op_url)
         number += 1
+        retries = 0
         headers = LAST.get("headers") or {}
         stamp = taxii.parse_stamp(headers.get("X-TAXII-Date-Added-Last"))
         if stamp and (newest is None or stamp > newest):
@@ -3038,7 +3075,7 @@ check_side_name() {
 pull_pages() {
     local src=$1 resume=$2
     shift 2
-    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT
+    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why
     local count more types new_next m summary stamp
     while :; do
         page=$((page + 1))
@@ -3050,9 +3087,23 @@ pull_pages() {
         if [[ -n $next ]]; then QUERY+=("next=$next"); fi
         http "$src" GET "$url"
         if [[ $HTTP_CODE != 200 ]]; then
+            why=""
+            if [[ $HTTP_CODE == 504 ]]; then
+                why="HTTP 504 (gateway timeout)"
+            elif [[ $HTTP_ERR == *"Operation timed out"* ]]; then
+                why="no answer within ${HTTP_TIMEOUT}s"
+            fi
+            if [[ -n $why ]] && (( retries < PAGE_RETRIES )); then
+                retries=$((retries + 1))
+                warn "page $page: $why from $src: asking again in ${PAGE_RETRY_PAUSE}s ($retries/$PAGE_RETRIES)"
+                sleep "$PAGE_RETRY_PAUSE"
+                page=$((page - 1))
+                continue
+            fi
             http_fail "$src" "page $page: pull from $src"
             exit 1
         fi
+        retries=0
         stamp=$(response_header X-TAXII-Date-Added-Last)
         if [[ -n $stamp ]]; then WM_STAMPS+=("$stamp"); fi
         if [[ -z $WM_DATE ]]; then WM_DATE=$(response_header Date); fi
@@ -3811,6 +3862,8 @@ Move objects (SRC and DST are local or remote):
   When a server refuses a page because of invalid objects, sync, copy and
   push retry that page object by object, keep the refused objects in a
   -rejected.jsonl file next to the run log, and go on. --strict stops instead.
+  When a page gets no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy,
+  sync, copy and pull ask for it again after 30 seconds, up to 3 times.
 
 Service and removal:
   start | stop | restart

@@ -652,6 +652,18 @@ class TransferJob:
         return cls(**data)
 
 
+# A page with no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, is asked
+# for again (same 'next' token, same limit) after PAGE_RETRY_PAUSE seconds, up
+# to PAGE_RETRIES times. Such timeouts come and go: a request the server lost,
+# or a kept-alive connection a firewall dropped.
+PAGE_RETRIES = 3
+PAGE_RETRY_PAUSE = 30
+
+
+def page_retry_warning(number, source, why, retry):
+    return f"page {number}: {why} from {source}: asking again in {PAGE_RETRY_PAUSE}s ({retry}/{PAGE_RETRIES})"
+
+
 def resume_next(token):
     """The option that resumes a transfer at the page of TOKEN."""
     return f"--next {shlex.quote(token)}" if token else ""
@@ -925,12 +937,14 @@ class ClientHelper:
         from cabby.exceptions import InvalidResponseError
 
         self.http_error = requests.HTTPError
+        self.read_timeout = requests.ReadTimeout
         self.client_class = Client21
         self.invalid_response = InvalidResponseError
         self.failures = (requests.RequestException, InvalidResponseError, ValueError, OSError)
         self.config = config
         self.events = Events(as_json=False)
         self.last = {}
+        self.sessions = []
 
     def remember(self, response, *args, **kwargs):
         """requests hook: keep the last response, log each request."""
@@ -947,6 +961,20 @@ class ClientHelper:
             url = f"{url[:200]}... ({len(url)} characters)"
         self.events.detail(f"cabby: {request.method} {url} -> HTTP {response.status_code} "
                            f"in {secs(response.elapsed.total_seconds())} ({human_size(self.last['size'])})")
+
+    def timed_out(self, exc):
+        """How EXC says the server did not answer in time (PAGE_RETRIES), or ""."""
+        if isinstance(exc, self.read_timeout):
+            return f"no answer within {self.config['timeout']}s"
+        response = getattr(exc, "response", None)
+        if isinstance(exc, self.http_error) and response is not None and response.status_code == 504:
+            return "HTTP 504 (gateway timeout)"
+        return ""
+
+    def drop_connections(self):
+        """Close the kept-alive connections: the next requests open new ones."""
+        for session in self.sessions:
+            session.close()
 
     def fail(self, exc, profile, op, method, url, collection_url=None):
         """Describe the failed request for the script, then exit 3."""
@@ -986,6 +1014,7 @@ class ClientHelper:
             urllib3.disable_warnings()
             client.session.verify = False
         client.session.hooks["response"].append(self.remember)
+        self.sessions.append(client.session)
         return client
 
     def api_root(self, profile, root_url, op):
@@ -1042,17 +1071,22 @@ class CabbyCollection:
     def fail(self, exc, what, method="POST", url=None):
         self.helper.fail(exc, self.ref.side, what, method, url or self.ref.url + "objects/", self.ref.url)
 
-    def pages(self, options, report):
-        filters = {
-            "limit": int(options.limit) if options.limit else None,
-            "match": options.filters() or None,
-            "next_token": options.next or None,
+    def object_pages(self, options, token):
+        """misp-cabby's pages, from the page of TOKEN on."""
+        return self.root.object_pages(
+            self.ref.collection_id,
+            limit=int(options.limit) if options.limit else None,
+            match=options.filters() or None,
+            next_token=token or None,
             # The script passes --added-after normalised by format_stamp: the
             # exact form misp-cabby accepts.
-            "added_after": options.added_after or None,
-        }
-        pages = self.root.object_pages(self.ref.collection_id, **filters)
-        number = 0
+            added_after=options.added_after or None,
+        )
+
+    def pages(self, options, report):
+        token = options.next
+        pages = self.object_pages(options, token)
+        number = retries = 0
         warned = False
         while True:
             started = time.monotonic()
@@ -1061,8 +1095,19 @@ class CabbyCollection:
             except StopIteration:
                 return
             except self.helper.failures as exc:
+                why = self.helper.timed_out(exc)
+                # Without a 'next' token, only the first page can be asked for again.
+                if why and retries < PAGE_RETRIES and (token or not number):
+                    retries += 1
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries))
+                    time.sleep(PAGE_RETRY_PAUSE)
+                    # On new connections: the timeout may come from a dead kept-alive one.
+                    self.helper.drop_connections()
+                    pages = self.object_pages(options, token)
+                    continue
                 self.fail(exc, f"page {number + 1}: read from {self.name}", "GET")
             number += 1
+            retries = 0
             last = self.helper.last
             headers = last.get("headers") or {}
             more, token = bool(page.get("more")), page.get("next") or ""
@@ -2053,16 +2098,31 @@ class CurlCollection:
         self.name = side.name
         self.url = f"{side.collection_url}objects/"
 
+    def timed_out(self, result):
+        """How RESULT says the server did not answer in time (PAGE_RETRIES), or ""."""
+        if result.code == 504:
+            return "HTTP 504 (gateway timeout)"
+        if not result.answered and "Operation timed out" in result.error:
+            return f"no answer within {self.ctl.cfg.HTTP_TIMEOUT}s"
+        return ""
+
     def pages(self, options, report):
         ctl, side = self.ctl, self.side
         token = options.next
-        number = 0
+        number = retries = 0
         while True:
-            number += 1
             result = ctl.http(side, "GET", self.url, query=options.query(token))
             if result.code != 200:
-                ctl.http_fail(side, f"page {number}: pull from {side}")
+                why = self.timed_out(result)
+                if why and retries < PAGE_RETRIES:
+                    retries += 1
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries))
+                    time.sleep(PAGE_RETRY_PAUSE)
+                    continue
+                ctl.http_fail(side, f"page {number + 1}: pull from {side}")
                 raise SystemExit(1)
+            number += 1
+            retries = 0
             try:
                 objects, more, new_token = parse_page(ctl.body)
             except TaxiiError as error:
@@ -4266,6 +4326,8 @@ MOVE_NOTES = (
     "When a server refuses a page because of invalid objects, sync, copy and push retry that page object by "
     "object, keep the refused objects in a -rejected.jsonl file next to the run log, and go on. --strict stops "
     "instead.",
+    "When a page gets no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, sync, copy and pull ask for it "
+    "again after 30 seconds, up to 3 times.",
 )
 CLOSING_NOTES = (
     "TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby), which setup-env.sh installs in "
