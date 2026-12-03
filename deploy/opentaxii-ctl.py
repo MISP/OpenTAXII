@@ -18,11 +18,14 @@ helpers, which the script starts itself:
   in the server virtualenv, as the service user.
 
 Adding a command: write a cmd_NAME method of Ctl (dashes in NAME become
-underscores) and add its parser to build_parser().
+underscores) and add its parser to build_parser(), which also writes the
+"help" text.
 """
 
 import argparse
+import builtins
 import collections
+import dataclasses
 import datetime
 import difflib
 import email.utils
@@ -42,8 +45,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import traceback
+import typing
 import urllib.parse
 import uuid
 
@@ -53,12 +58,17 @@ if sys.version_info < (3, 10):
 CTL_VERSION = "0.1.0"
 TAXII_MT = "application/taxii+json;version=2.1"
 GENERATOR = "opentaxii-ctl.py"
+POSITIVE = re.compile(r"[1-9][0-9]*")
 
 if sys.stderr.isatty() and not os.environ.get("NO_COLOR"):
     C_RED, C_GREEN, C_YELLOW = "\033[31m", "\033[32m", "\033[33m"
     C_BOLD, C_DIM, C_OFF = "\033[1m", "\033[2m", "\033[0m"
 else:
     C_RED = C_GREEN = C_YELLOW = C_BOLD = C_DIM = C_OFF = ""
+
+
+class UsageError(Exception):
+    """A wrong command line: the run stops with exit code 2."""
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +84,13 @@ EPOCH = "1970-01-01T00:00:00.000000Z"
 # Without X-TAXII-Date-Added-Last, the watermark is the server time of the
 # first page minus this many seconds.
 WATERMARK_MARGIN = 300
+# Resources below an API root URL. "discovery" is below the server URL.
+RESOURCE_PATHS = {
+    "apiroot": "",
+    "collections": "collections/",
+    "collection": "collections/{collection_id}/",
+    "objects1": "collections/{collection_id}/objects/",  # with limit=1
+}
 
 
 class TaxiiError(Exception):
@@ -102,6 +119,11 @@ def is_uuid(value):
     )
 
 
+def resource_url(root_url, kind, collection_id=""):
+    """URL of the KIND resource (see RESOURCE_PATHS) of an API root."""
+    return root_url + RESOURCE_PATHS[kind].format(collection_id=collection_id)
+
+
 def load_json(raw):
     """Bytes of a TAXII answer -> JSON value."""
     if not raw.strip():
@@ -121,14 +143,26 @@ def load_object(raw):
     return data
 
 
-def collection_line(item):
-    """(id, can read, can write, title) of a collection resource."""
-    return (
-        str(item.get("id") or "-"),
-        yes_no(item.get("can_read")),
-        yes_no(item.get("can_write")),
-        str(item.get("title") or ""),
-    )
+class CollectionInfo(typing.NamedTuple):
+    """A collection resource: what the account may do with it."""
+
+    id: str
+    can_read: bool
+    can_write: bool
+    title: str
+
+    @classmethod
+    def from_resource(cls, item):
+        return cls(
+            str(item.get("id") or "-"),
+            bool(item.get("can_read")),
+            bool(item.get("can_write")),
+            str(item.get("title") or ""),
+        )
+
+    def row(self):
+        """(id, yes or no, yes or no, title): the columns the script prints."""
+        return self.id, yes_no(self.can_read), yes_no(self.can_write), self.title
 
 
 def parse_discovery(raw):
@@ -144,11 +178,11 @@ def parse_apiroot(raw):
 
 
 def parse_collections(raw):
-    return [collection_line(item) for item in load_object(raw).get("collections") or []]
+    return [CollectionInfo.from_resource(item) for item in load_object(raw).get("collections") or []]
 
 
 def parse_collection(raw):
-    return collection_line(load_object(raw))
+    return CollectionInfo.from_resource(load_object(raw))
 
 
 def find_collection(raw, title):
@@ -187,23 +221,38 @@ def first_id(objects):
     return "-"
 
 
+@dataclasses.dataclass
+class TaxiiStatus:
+    """A TAXII status resource: what the server did with one envelope."""
+
+    status: str
+    ok: int
+    failed: int
+    pending: int
+    id: str
+    failures: dict  # object ID -> the server's message
+
+    @classmethod
+    def from_resource(cls, data):
+        """Raises ValueError or TypeError when DATA is not a status."""
+        failures = {}
+        for failure in data.get("failures") or []:
+            if isinstance(failure, dict):
+                failures[str(failure.get("id") or "-")] = clean(failure.get("message") or "")
+        return cls(
+            status=str(data.get("status") or "-"),
+            ok=int(data.get("success_count") or 0),
+            failed=int(data.get("failure_count") or 0),
+            pending=int(data.get("pending_count") or 0),
+            id=str(data.get("id") or "-"),
+            failures=failures,
+        )
+
+
 def parse_status(raw):
     """A TAXII status resource. Raises TaxiiError, ValueError or TypeError
     when RAW is not one."""
-    data = load_object(raw)
-    failures = []
-    for failure in (data.get("failures") or [])[:20]:
-        if isinstance(failure, dict):
-            failures.append((str(failure.get("id") or "-"), clean(failure.get("message") or "")[:300]))
-    return {
-        "status": str(data.get("status") or "-"),
-        "ok": int(data.get("success_count") or 0),
-        "failed": int(data.get("failure_count") or 0),
-        "pending": int(data.get("pending_count") or 0),
-        "id": str(data.get("id") or "-"),
-        "failures": failures,
-        "answer": data,
-    }
+    return TaxiiStatus.from_resource(load_object(raw))
 
 
 def error_message(raw):
@@ -323,7 +372,8 @@ def next_watermark(base, count, date, stamps):
 class Refused:
     """Objects a collection refused, kept across runs: one line per object,
     id, version and the server's message, tab separated. A new version of a
-    refused object is not in the index: it is pushed again."""
+    refused object is not in the index: it is pushed again. Without a PATH,
+    nothing is kept."""
 
     def __init__(self, path):
         self.path = path
@@ -351,17 +401,12 @@ class Refused:
             stream.write("\t".join(key + (self.entries[key],)) + "\n")
 
     def record(self, objects, status):
-        """After a 2xx answer: the objects the status lists as failures join
-        the index, the others leave it."""
-        failures = {
-            str(item.get("id")): item.get("message", "")
-            for item in status.get("failures") or []
-            if isinstance(item, dict)
-        }
+        """After a 2xx answer: the objects the TaxiiStatus lists as failures
+        join the index, the others leave it."""
         for obj in objects:
-            if str(obj.get("id")) in failures:
-                self.add(obj, failures[str(obj.get("id"))])
-        self.forget([obj for obj in objects if str(obj.get("id")) not in failures])
+            if str(obj.get("id")) in status.failures:
+                self.add(obj, status.failures[str(obj.get("id"))])
+        self.forget([obj for obj in objects if str(obj.get("id")) not in status.failures])
 
     def forget(self, objects):
         """Accepted objects leave the index. Returns how many did."""
@@ -398,28 +443,415 @@ def human_size(count):
 
 
 # ---------------------------------------------------------------------------
+# Moving objects (used by the script with curl, and by the "_client" helper
+# with misp-cabby)
+#
+# A transfer (TransferJob) reads the pages of a source collection and pushes
+# each one to a destination collection (copy, sync) or writes it to a file
+# (pull), or pushes the objects of a file (push). run_transfer() does it the
+# same way over both transports. Each transport gives a collection endpoint:
+#   name                          local or remote
+#   pages(options, report)        its pages of objects (Page), one request
+#                                 per page; a failed request ends the run
+#   add(objects, what, refusable) POST one envelope -> TaxiiStatus, or None
+#                                 when the answer is not a status; raises
+#                                 Refusal for HTTP 400 or 422 if REFUSABLE,
+#                                 else ends the run, like other failures
+#   present(objects, what)        (id, version) pairs the collection already
+#                                 holds (--precheck); raises Refusal
+# The report receives the progress: info, ok, warn and detail (messages),
+# resume and continue_with (arguments to add to the command that goes on),
+# rejects (the file of refused objects) and totals (TransferStats).
+# ---------------------------------------------------------------------------
+
+
+class Page(typing.NamedTuple):
+    """One page of objects as a source served it."""
+
+    objects: list
+    more: bool
+    next: str  # "" when the server sent no next token
+    seconds: float
+    size: int
+    date_added_last: str  # X-TAXII-Date-Added-Last, "" when missing
+    date: str  # the server's Date header
+
+
+@dataclasses.dataclass
+class TransferStats:
+    """Counts of one transfer, and what the next watermark needs."""
+
+    pages: int = 0
+    read: int = 0
+    ok: int = 0
+    failed: int = 0
+    pending: int = 0
+    skipped: int = 0
+    present: int = 0
+    complete: bool = False  # the last page was read
+    newest: str = ""  # latest X-TAXII-Date-Added-Last
+    first_date: str = ""  # Date header of the first page
+
+    def page_read(self, page):
+        self.pages += 1
+        self.read += len(page.objects)
+        stamp = parse_stamp(page.date_added_last)
+        if stamp and (not self.newest or stamp > parse_stamp(self.newest)):
+            self.newest = format_stamp(stamp)
+        if not self.first_date:
+            self.first_date = page.date
+
+
+class Refusal(Exception):
+    """The server refused a request with HTTP 400 or 422: for an envelope,
+    because of an invalid object."""
+
+    def __init__(self, code, message):
+        super().__init__(f"HTTP {code}: {message}")
+        self.code = code
+        self.message = message
+
+
+class CollectionRef(typing.NamedTuple):
+    """Where a collection is: side (local or remote), API root URL and ID."""
+
+    side: str
+    root_url: str
+    collection_id: str
+
+    @property
+    def url(self):
+        return resource_url(self.root_url, "collection", self.collection_id)
+
+
+@dataclasses.dataclass
+class PullOptions:
+    """Options of sync, copy and pull, checked (push uses strict only)."""
+
+    limit: str = ""
+    added_after: str = ""
+    next: str = ""
+    max_pages: int = 0
+    match: list = dataclasses.field(default_factory=list)
+    strict: bool = False
+    full: bool = False
+    precheck: bool = False
+    refused: str = ""  # --skip-refused, --retry-refused, or "": SKIP_REFUSED
+
+    @classmethod
+    def from_args(cls, args, page_limit):
+        """The options of ARGS (argparse); PAGE_LIMIT when there is no
+        --limit. Raises UsageError."""
+        options = cls(
+            limit=page_limit if args.limit is None else args.limit,
+            next=args.next or "",
+            match=list(args.match),
+            strict=args.strict,
+            full=getattr(args, "full", False),
+            precheck=getattr(args, "precheck", False),
+            refused=getattr(args, "refused", None) or "",
+        )
+        if options.limit and not POSITIVE.fullmatch(options.limit):
+            raise UsageError("--limit must be a positive number")
+        if not re.fullmatch(r"[0-9]+", args.max_pages):
+            raise UsageError("--max-pages must be a number")
+        options.max_pages = int(args.max_pages)
+        for match in options.match:
+            if "=" not in match:
+                raise UsageError("--match needs FIELD=VALUE, e.g. type=indicator")
+        if args.added_after:
+            stamp = parse_stamp(args.added_after)
+            if stamp is None:
+                raise UsageError("--added-after needs a timestamp such as 2026-01-31T00:00:00Z")
+            options.added_after = format_stamp(stamp)
+        if options.full and options.added_after:
+            raise UsageError("--full and --added-after exclude each other")
+        return options
+
+    def skip_refused(self, setting):
+        """Leave out the objects refused before: --skip-refused or
+        --retry-refused, else SETTING (SKIP_REFUSED)."""
+        if self.refused:
+            return self.refused == "--skip-refused"
+        return is_yes(setting)
+
+    def filters(self):
+        """--match as {field: [values]}."""
+        filters = {}
+        for match in self.match:
+            field, _, value = match.partition("=")
+            filters.setdefault(field, []).append(value)
+        return filters
+
+    def query(self, token):
+        """NAME=VALUE parameters of the request for the page after TOKEN."""
+        query = []
+        if self.limit:
+            query.append(f"limit={self.limit}")
+        if self.added_after:
+            query.append(f"added_after={self.added_after}")
+        for match in self.match:
+            field, _, value = match.partition("=")
+            query.append(f"match[{field}]={value}")
+        if token:
+            query.append(f"next={token}")
+        return query
+
+    def resume_args(self, page_limit):
+        """These options on the command line that resumes the run."""
+        text = ""
+        if self.limit and self.limit != page_limit:
+            text += f" --limit {self.limit}"
+        if self.added_after:
+            text += f" --added-after {shlex.quote(self.added_after)}"
+        for match in self.match:
+            text += f" --match {shlex.quote(match)}"
+        if self.full:
+            text += " --full"
+        if self.refused:
+            text += f" {self.refused}"
+        if self.precheck:
+            text += " --precheck"
+        return text
+
+
+@dataclasses.dataclass
+class TransferJob:
+    """One transfer, as the script runs it with curl or hands it to the
+    "_client" helper (as JSON)."""
+
+    options: PullOptions
+    source: typing.Optional[CollectionRef] = None  # None: push FILE
+    destination: typing.Optional[CollectionRef] = None  # None: pull
+    file: str = ""
+    batch: int = 500
+    start: int = 1
+    out: str = ""  # pull: append to this file,
+    out_fd: int = -1  # or write to this file descriptor
+    rejects: str = ""  # the objects the destination refused go there
+    refused: str = ""  # index of refused objects (Refused)
+    skip_refused: bool = False
+
+    def to_json(self):
+        return json.dumps(dataclasses.asdict(self))
+
+    @classmethod
+    def from_json(cls, text):
+        data = json.loads(text)
+        data["options"] = PullOptions(**data["options"])
+        for key in ("source", "destination"):
+            if data[key]:
+                data[key] = CollectionRef(*data[key])
+        return cls(**data)
+
+
+def resume_next(token):
+    """The option that resumes a transfer at the page of TOKEN."""
+    return f"--next {shlex.quote(token)}" if token else ""
+
+
+def read_pages(pages, source, options, stats, report, deliver):
+    """DELIVER(objects, label) each page of PAGES, read from the SOURCE
+    collection, until the last one or --max-pages."""
+    token = options.next
+    report.resume(resume_next(token))
+    for number, page in enumerate(pages, 1):
+        stats.page_read(page)
+        summary = type_summary(page.objects)
+        report.info(f"page {number}: {len(page.objects)} objects from {source} in {secs(page.seconds)} "
+                    f"({human_size(page.size)})" + (f": {summary}" if summary else ""))
+        report.detail(f"page {number}: more={yes_no(page.more)} next={page.next or '-'}")
+        if page.objects:
+            deliver(page.objects, f"page {number}")
+        report.totals(stats)
+        if not page.more:
+            stats.complete = True
+            break
+        token = page.next
+        if options.max_pages and number >= options.max_pages:
+            report.info(f"stopping after {number} pages (--max-pages)")
+            if token:
+                report.continue_with(resume_next(token))
+            break
+        report.resume(resume_next(token))
+    report.resume("")
+
+
+def push_batches(objects, job, pusher, stats, report):
+    """Push OBJECTS in batches of job.batch, from batch job.start on."""
+    chunks = batches(objects, job.batch)
+    for number, chunk in enumerate(chunks, 1):
+        if number < job.start:
+            continue
+        report.resume(f"--start {number}")
+        stats.pages = number
+        stats.read += len(chunk)
+        pusher.push(chunk, f"batch {number}/{len(chunks)}")
+        report.totals(stats)
+    report.resume("")
+
+
+class Pusher:
+    """Pushes envelopes to a destination collection endpoint. Leaves out the
+    objects it refused in earlier runs (--skip-refused) and those it already
+    holds (--precheck). When it refuses a whole envelope, pushes the objects
+    one by one to find the invalid ones (unless --strict), and keeps those in
+    the rejects file and the index of refused objects."""
+
+    def __init__(self, destination, job, stats, report):
+        self.destination = destination
+        self.name = destination.name
+        self.stats = stats
+        self.report = report
+        self.strict = job.options.strict
+        self.precheck = job.options.precheck
+        self.skip_refused = job.skip_refused
+        self.rejects = job.rejects
+        self.refused = Refused(job.refused)
+
+    def push(self, objects, label):
+        if self.skip_refused:
+            objects, known = self.refused.split(objects)
+            if known:
+                self.stats.skipped += len(known)
+                self.report.info(f"{label}: skipped {len(known)} objects {self.name} refused in an earlier run")
+        if self.precheck and objects:
+            objects = self.drop_present(objects, label)
+        if not objects:
+            return
+        started = time.monotonic()
+        try:
+            status = self.destination.add(objects, f"{label}: push to {self.name}", refusable=not self.strict)
+        except Refusal as refusal:
+            self.report.warn(f"{label}: {self.name} refused the page with HTTP {refusal.code}: {refusal.message}")
+            self.isolate(objects, label)
+            return
+        if status is not None:
+            self.record(label, objects, status)
+            self.count(status, label, time.monotonic() - started)
+
+    def drop_present(self, objects, label):
+        """Leave out the (id, version) pairs the manifest of the destination
+        already lists."""
+        started = time.monotonic()
+        try:
+            present = self.destination.present(objects, f"{label}: pre-check on {self.name}")
+        except Refusal as refusal:
+            self.report.warn(f"{label}: pre-check: {self.name} answered HTTP {refusal.code} to the manifest "
+                             "request: pushing without pre-check from now on")
+            self.precheck = False
+            return objects
+        push = [obj for obj in objects if object_key(obj) not in present]
+        self.stats.present += len(objects) - len(push)
+        self.report.info(f"{label}: pre-check: {len(objects) - len(push)} of {len(objects)} objects already in "
+                         f"{self.name} ({secs(time.monotonic() - started)})")
+        return push
+
+    def record(self, label, objects, status):
+        """The objects STATUS lists as refused join the index of refused
+        objects, the others leave it."""
+        try:
+            self.refused.record(objects, status)
+        except OSError:
+            self.report.warn(f"{label}: cannot update the list of refused objects {self.refused.path}")
+
+    def count(self, status, label, seconds):
+        stats = self.stats
+        stats.ok += status.ok
+        stats.failed += status.failed
+        stats.pending += status.pending
+        line = (f"{label}: {self.name} accepted {status.ok}, refused {status.failed}, pending {status.pending} "
+                f"(status {status.status}, {secs(seconds)})")
+        if status.failed:
+            self.report.warn(line)
+            for object_id, message in list(status.failures.items())[:20]:
+                self.report.warn(f"  refused {object_id}: {message[:300]}")
+        else:
+            self.report.ok(line)
+        self.report.detail(f"{label}: status id {status.id}")
+
+    def isolate(self, objects, label):
+        """The destination refused the whole envelope: push its objects one
+        at a time, keep the refused ones."""
+        self.report.warn(f"{label}: retrying its {len(objects)} objects one by one to find the invalid ones")
+        accepted = refused = 0
+        for obj in objects:
+            try:
+                status = self.destination.add([obj], f"{label}: push of one object to {self.name}", refusable=True)
+            except Refusal as refusal:
+                refused += 1
+                self.stats.failed += 1
+                self.keep_rejected(obj, refusal.message)
+                continue
+            if status is not None:
+                self.record(label, [obj], status)
+                accepted += status.ok
+                self.stats.ok += status.ok
+                self.stats.pending += status.pending
+        self.report.warn(f"{label}: {self.name} accepted {accepted}, refused {refused} (saved to {self.rejects})")
+
+    def keep_rejected(self, obj, message):
+        """OBJ goes to the rejects file and the index of refused objects."""
+        object_id = first_id([obj])
+        self.report.warn(f"  refused {object_id}: {message}")
+        with open(self.rejects, "a") as stream:
+            stream.write(json.dumps({"objects": [obj]}) + "\n")
+        self.report.rejects(self.rejects)
+        try:
+            self.refused.add(obj, message)
+        except OSError:
+            self.report.warn(f"  cannot add {object_id} to the list of refused objects {self.refused.path}")
+
+
+def run_transfer(job, endpoint, stats, report):
+    """Run JOB. ENDPOINT(CollectionRef) gives the endpoint of a collection;
+    STATS and REPORT get the progress."""
+    pusher = Pusher(endpoint(job.destination), job, stats, report) if job.destination else None
+    if job.file:
+        push_batches(read_objects(job.file), job, pusher, stats, report)
+        return
+    source = endpoint(job.source)
+    pages = source.pages(job.options, report)
+    if pusher is not None:
+        read_pages(pages, source.name, job.options, stats, report, pusher.push)
+        return
+    if job.out_fd >= 0:
+        stream = os.fdopen(job.out_fd, "w", closefd=False)
+    else:
+        stream = open(job.out, "a")
+    with stream:
+        def save(objects, label):
+            stream.write(json.dumps({"objects": objects}) + "\n")
+            stream.flush()
+
+        read_pages(pages, source.name, job.options, stats, report, save)
+
+
+# ---------------------------------------------------------------------------
 # "_client" helper: TAXII 2.1 requests made with misp-cabby (cabby.client21),
 # run with the client virtualenv.
 #
-#   _client CONFIG get SIDE KIND ROOT_URL [COLLECTION_ID]
-#       One resource as JSON on stdout. KIND: discovery, apiroot, collections,
-#       collection, objects1 (first page of one object).
-#   _client CONFIG transfer [options]
-#       Pages from a collection to another collection or a file, or the
-#       objects of a file to a collection. Progress goes to stdout as events,
-#       one JSON list per line: INFO/OK/WARN/DETAIL text, RESUME args,
-#       CONTINUE args, TOTALS pages read ok failed pending skipped present,
-#       REJECTS file, WATERMARK newest-date-added first-page-date (after
-#       reading every page), ERROR, END.
+#   _client CONFIG get PROFILE KIND ROOT_URL [COLLECTION_ID]
+#       One resource as JSON on stdout. PROFILE: a side of CONFIG (local,
+#       local-anon without credentials, remote). KIND: discovery, or one of
+#       RESOURCE_PATHS (objects1: first page of one object).
+#   _client CONFIG transfer JOB
+#       Run the TransferJob in the file JOB. The progress goes to stdout as
+#       events, one JSON list per line: [method of the report, arguments...],
+#       then ["end"]; ["error"] when a request failed.
 #
 # When a request fails, the failed request is described as JSON in the
-# config's error_file and the exit code is 3: the script replays the request
-# with curl to get the transport details.
+# config's error_file and the exit code is 3: the script explains it, and
+# replays it with curl for the transport details when the server did not
+# answer.
 # ---------------------------------------------------------------------------
 
 # Characters of match[id] values per manifest request: gunicorn refuses
 # request lines over 4094 bytes.
 PRECHECK_URL_BUDGET = 3000
+# The report methods the events of the "_client" helper may call (totals
+# gets a dict, the others text).
+REPORT_EVENTS = ("info", "ok", "warn", "detail", "resume", "continue_with", "rejects", "totals")
 
 
 def id_batches(ids):
@@ -436,37 +868,62 @@ def id_batches(ids):
         yield batch
 
 
-class TransferStats:
-    def __init__(self):
-        self.pages = self.read = self.ok = self.failed = self.pending = 0
-        self.skipped = self.present = 0
+class Events:
+    """The report of the "_client" helper. During a transfer, every call is
+    one JSON event on standard output, which the script replays onto its own
+    report; otherwise messages go to standard error."""
+
+    def __init__(self, as_json):
+        self.as_json = as_json
+
+    def send(self, name, *fields):
+        if self.as_json:
+            print(json.dumps([name, *fields]), flush=True)
+        elif name in ("info", "ok", "warn", "detail"):
+            print(fields[0], file=sys.stderr)
+
+    def info(self, message):
+        self.send("info", clean(message))
+
+    def ok(self, message):
+        self.send("ok", clean(message))
+
+    def warn(self, message):
+        self.send("warn", clean(message))
+
+    def detail(self, message):
+        self.send("detail", clean(message))
+
+    def resume(self, args):
+        self.send("resume", args)
+
+    def continue_with(self, args):
+        self.send("continue_with", args)
+
+    def rejects(self, path):
+        self.send("rejects", path)
+
+    def totals(self, stats):
+        self.send("totals", dataclasses.asdict(stats))
 
 
 class ClientHelper:
-    """The "_client" helper. Imports misp-cabby: only runs in CLIENT_VENV."""
+    """The "_client" helper: a misp-cabby client per side of the
+    configuration, and the description of a failed request for the script.
+    Imports misp-cabby: only runs in CLIENT_VENV."""
 
     def __init__(self, config):
         import requests
         from cabby.client21 import Client21
         from cabby.exceptions import InvalidResponseError
 
-        self.requests = requests
+        self.http_error = requests.HTTPError
         self.client_class = Client21
         self.invalid_response = InvalidResponseError
         self.failures = (requests.RequestException, InvalidResponseError, ValueError, OSError)
         self.config = config
-        self.events = False
+        self.events = Events(as_json=False)
         self.last = {}
-
-    def emit(self, kind, *fields):
-        if self.events:
-            print(json.dumps([kind] + [clean(field) for field in fields]), flush=True)
-        elif kind in ("INFO", "OK", "WARN", "DETAIL"):
-            print(clean(fields[0]), file=sys.stderr)
-
-    def emit_totals(self, stats):
-        self.emit("TOTALS", stats.pages, stats.read, stats.ok, stats.failed, stats.pending,
-                  stats.skipped, stats.present)
 
     def remember(self, response, *args, **kwargs):
         """requests hook: keep the last response, log each request."""
@@ -481,15 +938,15 @@ class ClientHelper:
         url = request.url
         if len(url) > 300:
             url = f"{url[:200]}... ({len(url)} characters)"
-        self.emit("DETAIL", f"cabby: {request.method} {url} -> HTTP {response.status_code} "
-                            f"in {secs(response.elapsed.total_seconds())} ({human_size(self.last['size'])})")
+        self.events.detail(f"cabby: {request.method} {url} -> HTTP {response.status_code} "
+                           f"in {secs(response.elapsed.total_seconds())} ({human_size(self.last['size'])})")
 
-    def fail(self, exc, side, op, method, url, collection_url=None):
+    def fail(self, exc, profile, op, method, url, collection_url=None):
         """Describe the failed request for the script, then exit 3."""
         response = getattr(exc, "response", None)
         request = getattr(exc, "request", None)
         record = {
-            "side": side,
+            "side": profile,
             "op": op,
             "method": method,
             "url": getattr(request, "url", None) or url,
@@ -507,11 +964,11 @@ class ClientHelper:
                           content_type=self.last["content_type"])
         with open(self.config["error_file"], "w") as stream:
             json.dump(record, stream)
-        self.emit("ERROR", op)
+        self.events.send("error", op)
         sys.exit(3)
 
-    def client_for(self, side):
-        conf = self.config["sides"][side]
+    def client_for(self, profile):
+        conf = self.config["sides"][profile]
         client = self.client_class(conf["discovery"], headers=conf.get("headers") or None,
                                    timeout=self.config["timeout"])
         client.set_auth(username=conf.get("username"), password=conf.get("password"),
@@ -524,280 +981,116 @@ class ClientHelper:
         client.session.hooks["response"].append(self.remember)
         return client
 
-    def api_root(self, side, root_url, op):
+    def api_root(self, profile, root_url, op):
         try:
-            return self.client_for(side).api_root(root_url)
+            return self.client_for(profile).api_root(root_url)
         except self.failures as exc:
-            self.fail(exc, side, op, "GET", root_url)
+            self.fail(exc, profile, op, "GET", root_url)
 
-    def get(self, side, kind, root_url="", collection_id=""):
+    def get(self, profile, kind, root_url="", collection_id=""):
+        if kind != "discovery" and kind not in RESOURCE_PATHS:
+            sys.exit(f"unknown resource {kind}")
         url = root_url
         try:
             if kind == "discovery":
-                client = self.client_for(side)
+                client = self.client_for(profile)
                 url = client.discovery_url
                 data = client.discover()
             else:
-                root = self.client_for(side).api_root(root_url)
-                if kind == "apiroot":
-                    data = root.info()
-                elif kind == "collections":
-                    url = root_url + "collections/"
-                    data = root.get_collections()
-                elif kind == "collection":
-                    url = f"{root_url}collections/{collection_id}/"
-                    data = root.get_collection(collection_id)
-                elif kind == "objects1":
-                    url = f"{root_url}collections/{collection_id}/objects/?limit=1"
-                    data = next(iter(root.object_pages(collection_id, limit=1)))
-                else:
-                    sys.exit(f"unknown resource {kind}")
+                url = resource_url(root_url, kind, collection_id)
+                root = self.client_for(profile).api_root(root_url)
+                read = {
+                    "apiroot": root.info,
+                    "collections": root.get_collections,
+                    "collection": lambda: root.get_collection(collection_id),
+                    "objects1": lambda: next(iter(root.object_pages(collection_id, limit=1))),
+                }
+                data = read[kind]()
         except self.failures as exc:
-            self.fail(exc, side, f"get {kind}", "GET", url)
+            self.fail(exc, profile, f"get {kind}", "GET", url)
         json.dump(data, sys.stdout)
 
-    def pull(self, args, target, out, stats):
-        op_url = f"{args.src_root}collections/{args.src_collection}/objects/"
-        root = self.api_root(args.src, args.src_root, f"connect to {args.src}")
-        match = {}
-        for item in args.match:
-            field, _, value = item.partition("=")
-            match.setdefault(field, []).append(value)
-        # The script passes --added-after normalised by format_stamp: the
-        # exact form misp-cabby accepts.
-        filters = {"limit": args.limit, "match": match or None, "next_token": args.next,
-                   "added_after": args.added_after or None}
-        pages = root.object_pages(args.src_collection, **filters)
-        token = args.next
+    def transfer(self, job_path):
+        self.events = Events(as_json=True)
+        with open(job_path) as stream:
+            job = TransferJob.from_json(stream.read())
+        stats = TransferStats()
+        try:
+            run_transfer(job, lambda ref: CabbyCollection(self, ref), stats, self.events)
+        except TaxiiError as error:
+            sys.exit(str(error))
+        self.events.totals(stats)
+        self.events.send("end")
+
+
+class CabbyCollection:
+    """A collection endpoint (see "Moving objects") reached with misp-cabby."""
+
+    def __init__(self, helper, ref):
+        self.helper = helper
+        self.ref = ref
+        self.name = ref.side
+        self.root = helper.api_root(ref.side, ref.root_url, f"connect to {ref.side}")
+
+    def fail(self, exc, what, method="POST", url=None):
+        self.helper.fail(exc, self.ref.side, what, method, url or self.ref.url + "objects/", self.ref.url)
+
+    def pages(self, options, report):
+        filters = {
+            "limit": int(options.limit) if options.limit else None,
+            "match": options.filters() or None,
+            "next_token": options.next or None,
+            # The script passes --added-after normalised by format_stamp: the
+            # exact form misp-cabby accepts.
+            "added_after": options.added_after or None,
+        }
+        pages = self.root.object_pages(self.ref.collection_id, **filters)
         number = 0
         warned = False
-        complete = False
-        newest = first_date = None
         while True:
-            self.emit("RESUME", f"--next {shlex.quote(token)}" if token else "")
             started = time.monotonic()
             try:
                 page = next(pages)
             except StopIteration:
-                complete = True
-                break
-            except self.failures as exc:
-                self.fail(exc, args.src, f"page {number + 1}: read from {args.src}", "GET", op_url)
-            number += 1
-            headers = self.last.get("headers") or {}
-            stamp = parse_stamp(headers.get("X-TAXII-Date-Added-Last"))
-            if stamp and (newest is None or stamp > newest):
-                newest = stamp
-            if first_date is None:
-                first_date = headers.get("Date") or "-"
-            objects = page.get("objects") or []
-            stats.pages = number
-            stats.read += len(objects)
-            summary = type_summary(objects)
-            self.emit("INFO", f"page {number}: {len(objects)} objects from {args.src} in "
-                              f"{secs(time.monotonic() - started)} ({human_size(self.last.get('size', 0))})"
-                              + (f": {summary}" if summary else ""))
-            self.emit("DETAIL", f"page {number}: more={page.get('more')} next={page.get('next')}")
-            if objects:
-                if target is not None:
-                    target.push(objects, f"page {number}", stats)
-                else:
-                    out.write(json.dumps({"objects": objects}) + "\n")
-                    out.flush()
-            self.emit_totals(stats)
-            if not page.get("more"):
-                complete = True
-                break
-            token = page.get("next") or None
-            if token is None and not warned:
-                warned = True
-                self.emit("WARN", f"the {args.src} server pages with X-TAXII-Date-Added-Last instead of "
-                                  "'next': an interrupted run cannot resume from the failed page")
-            if args.max_pages and number >= args.max_pages:
-                self.emit("INFO", f"stopping after {number} pages (--max-pages)")
-                if token:
-                    self.emit("CONTINUE", f"--next {shlex.quote(token)}")
-                break
-        if complete:
-            self.emit("WATERMARK", format_stamp(newest) if newest else "-", first_date or "-")
-
-    def push_file(self, args, target, stats):
-        try:
-            chunks = batches(read_objects(args.file), args.batch)
-        except (OSError, TaxiiError) as error:
-            sys.exit(str(error))
-        for number, objects in enumerate(chunks, 1):
-            if number < args.start:
-                continue
-            self.emit("RESUME", f"--start {number}")
-            stats.pages = number
-            stats.read += len(objects)
-            target.push(objects, f"batch {number}/{len(chunks)}", stats)
-            self.emit_totals(stats)
-
-    def transfer(self, argv):
-        self.events = True
-        parser = argparse.ArgumentParser(prog="_client transfer")
-        parser.add_argument("--src")
-        parser.add_argument("--src-root")
-        parser.add_argument("--src-collection")
-        parser.add_argument("--dst")
-        parser.add_argument("--dst-root")
-        parser.add_argument("--dst-collection")
-        parser.add_argument("--out")
-        parser.add_argument("--out-fd", type=int)
-        parser.add_argument("--file")
-        parser.add_argument("--batch", type=int, default=500)
-        parser.add_argument("--start", type=int, default=1)
-        parser.add_argument("--limit", type=int)
-        parser.add_argument("--added-after")
-        parser.add_argument("--match", action="append", default=[])
-        parser.add_argument("--next")
-        parser.add_argument("--max-pages", type=int, default=0)
-        parser.add_argument("--strict", action="store_true")
-        parser.add_argument("--rejects")
-        parser.add_argument("--refused")
-        parser.add_argument("--skip-refused", action="store_true")
-        parser.add_argument("--precheck", action="store_true")
-        args = parser.parse_args(argv)
-        stats = TransferStats()
-        target = None
-        if args.dst:
-            target = ClientTarget(self, args.dst, args.dst_root, args.dst_collection, args)
-        if args.file:
-            self.push_file(args, target, stats)
-        else:
-            out = None
-            if args.out_fd is not None:
-                out = os.fdopen(args.out_fd, "w")
-            elif args.out:
-                out = open(args.out, "a")
-            self.pull(args, target, out, stats)
-            if out is not None:
-                out.close()
-        self.emit_totals(stats)
-        self.emit("RESUME", "")
-        self.emit("END")
-
-
-class ClientTarget:
-    """A collection that receives objects, for the "_client" helper."""
-
-    def __init__(self, helper, side, root_url, collection_id, args):
-        self.helper = helper
-        self.side = side
-        self.collection_id = collection_id
-        self.url = f"{root_url}collections/{collection_id}/"
-        self.root = helper.api_root(side, root_url, f"connect to {side}")
-        self.strict = args.strict
-        self.rejects = args.rejects
-        self.refused = Refused(args.refused)
-        self.skip_refused = args.skip_refused
-        self.precheck = args.precheck
-
-    def _add(self, objects):
-        return self.root.add_objects(self.collection_id, {"objects": objects})
-
-    def fail(self, exc, op, method="POST", url=None):
-        self.helper.fail(exc, self.side, op, method, url or self.url + "objects/", self.url)
-
-    def push(self, objects, label, stats):
-        emit = self.helper.emit
-        if self.skip_refused:
-            objects, known = self.refused.split(objects)
-            if known:
-                stats.skipped += len(known)
-                emit("INFO", f"{label}: skipped {len(known)} objects {self.side} refused in an earlier run")
-        if self.precheck and objects:
-            objects = self.drop_present(objects, label, stats)
-        if not objects:
-            return
-        started = time.monotonic()
-        try:
-            status = self._add(objects)
-        except self.helper.requests.HTTPError as exc:
-            code = exc.response.status_code if exc.response is not None else None
-            if code in (400, 422) and not self.strict:
-                emit("WARN", f"{label}: {self.side} refused the page with HTTP {code}: "
-                             f"{error_message(exc.response.content)}")
-                self.isolate(objects, label, stats)
                 return
-            self.fail(exc, f"{label}: push to {self.side}")
-        except self.helper.failures as exc:
-            self.fail(exc, f"{label}: push to {self.side}")
-        self.refused.record(objects, status)
-        self.report(status, label, stats, time.monotonic() - started)
+            except self.helper.failures as exc:
+                self.fail(exc, f"page {number + 1}: read from {self.name}", "GET")
+            number += 1
+            last = self.helper.last
+            headers = last.get("headers") or {}
+            more, token = bool(page.get("more")), page.get("next") or ""
+            yield Page(page.get("objects") or [], more, token, time.monotonic() - started, last.get("size", 0),
+                       headers.get("X-TAXII-Date-Added-Last") or "", headers.get("Date") or "")
+            if more and not token and not warned:
+                warned = True
+                report.warn(f"the {self.name} server pages with X-TAXII-Date-Added-Last instead of 'next': "
+                            "an interrupted run cannot resume from the failed page")
 
-    def drop_present(self, objects, label, stats):
-        """--precheck: leave out the (id, version) pairs the manifest of the
-        collection already lists."""
-        started = time.monotonic()
+    def add(self, objects, what, refusable):
+        try:
+            answer = self.root.add_objects(self.ref.collection_id, {"objects": objects})
+            return TaxiiStatus.from_resource(answer)
+        except self.helper.http_error as exc:
+            code = exc.response.status_code if exc.response is not None else None
+            if refusable and code in (400, 422):
+                raise Refusal(code, error_message(exc.response.content)) from None
+            self.fail(exc, what)
+        except self.helper.failures as exc:
+            self.fail(exc, what)
+
+    def present(self, objects, what):
         present = set()
         try:
             for batch in id_batches(sorted({str(obj.get("id")) for obj in objects})):
-                for page in self.root.manifest_pages(self.collection_id,
-                                                     match={"id": batch, "version": "all"}):
+                for page in self.root.manifest_pages(self.ref.collection_id, match={"id": batch, "version": "all"}):
                     for entry in page.get("objects") or []:
                         present.add((entry.get("id"), version_key(entry.get("version"))))
-        except self.helper.requests.HTTPError as exc:
+        except self.helper.http_error as exc:
             code = exc.response.status_code if exc.response is not None else "?"
-            self.helper.emit("WARN", f"{label}: pre-check: {self.side} answered HTTP {code} "
-                                     "to the manifest request: pushing without pre-check from now on")
-            self.precheck = False
-            return objects
+            raise Refusal(code, error_message(exc.response.content) if exc.response is not None else "") from None
         except self.helper.failures as exc:
-            self.fail(exc, f"{label}: pre-check on {self.side}", "GET", self.url + "manifest/")
-        push = [obj for obj in objects if object_key(obj) not in present]
-        stats.present += len(objects) - len(push)
-        self.helper.emit("INFO", f"{label}: pre-check: {len(objects) - len(push)} of {len(objects)} objects "
-                                 f"already in {self.side} ({secs(time.monotonic() - started)})")
-        return push
-
-    def report(self, status, label, stats, seconds):
-        emit = self.helper.emit
-        accepted = int(status.get("success_count") or 0)
-        refused = int(status.get("failure_count") or 0)
-        pending = int(status.get("pending_count") or 0)
-        stats.ok += accepted
-        stats.failed += refused
-        stats.pending += pending
-        line = (f"{label}: {self.side} accepted {accepted}, refused {refused}, pending {pending} "
-                f"(status {status.get('status', '?')}, {secs(seconds)})")
-        if refused:
-            emit("WARN", line)
-            for failure in (status.get("failures") or [])[:20]:
-                emit("WARN", f"  refused {failure.get('id', '?')}: {failure.get('message', '')}")
-        else:
-            emit("OK", line)
-        emit("DETAIL", f"{label}: status id {status.get('id', '-')}")
-
-    def isolate(self, objects, label, stats):
-        """The server refused the whole page: find the invalid objects."""
-        emit = self.helper.emit
-        emit("WARN", f"{label}: retrying its {len(objects)} objects one by one to find the invalid ones")
-        accepted = refused = 0
-        for obj in objects:
-            try:
-                status = self._add([obj])
-            except self.helper.requests.HTTPError as exc:
-                if exc.response is None or exc.response.status_code not in (400, 422):
-                    self.fail(exc, f"{label}: push of one object to {self.side}")
-                refused += 1
-                stats.failed += 1
-                message = error_message(exc.response.content)
-                emit("WARN", f"  refused {obj.get('id', '?')}: {message}")
-                with open(self.rejects, "a") as stream:
-                    stream.write(json.dumps({"objects": [obj]}) + "\n")
-                emit("REJECTS", self.rejects)
-                self.refused.add(obj, message)
-                continue
-            except self.helper.failures as exc:
-                self.fail(exc, f"{label}: push of one object to {self.side}")
-            self.refused.record([obj], status)
-            accepted += int(status.get("success_count") or 0)
-            stats.ok += int(status.get("success_count") or 0)
-            stats.pending += int(status.get("pending_count") or 0)
-        emit("WARN", f"{label}: {self.side} accepted {accepted}, refused {refused} (saved to {self.rejects})")
+            self.fail(exc, what, "GET", self.ref.url + "manifest/")
+        return present
 
 
 def client_main(argv):
@@ -808,7 +1101,7 @@ def client_main(argv):
     if command == "get":
         helper.get(*args)
     elif command == "transfer":
-        helper.transfer(args)
+        helper.transfer(*args)
     else:
         sys.exit(f"unknown command {command}")
 
@@ -819,24 +1112,47 @@ def client_main(argv):
 # ---------------------------------------------------------------------------
 
 
-def server_main(argv):
-    """Entry point of the "_server" helper: COMMAND ARGS..."""
-    from opentaxii.cli import app
+def taxii2_api(server):
+    """The TAXII 2.1 persistence API of OpenTAXII's SERVER."""
+    if server.servers.taxii2 is None:
+        sys.exit("TAXII 2 is disabled in the server configuration")
+    return server.servers.taxii2.persistence.api
+
+
+def object_counts(api):
+    """Objects per collection ID."""
     from opentaxii.persistence.sqldb import taxii2models
     from sqlalchemy import func
 
+    model = taxii2models.STIXObject
+    query = api.db.session.query(model.collection_id, func.count()).group_by(model.collection_id)
+    return {str(collection_id): count for collection_id, count in query.all()}
+
+
+def add_collection_with_id(api, collection_id, root_uuid, **fields):
+    """A collection with the ID COLLECTION_ID. OpenTAXII's add_collection
+    only makes random IDs: this writes the row itself."""
+    from opentaxii.persistence.sqldb import taxii2models
+
+    model = taxii2models.Collection
+    session = api.db.session
+    other = session.query(model).filter(model.id == uuid.UUID(collection_id)).one_or_none()
+    if other is not None:
+        sys.exit(f"collection {collection_id} already exists in API root {other.api_root_id}")
+    collection = model(id=uuid.UUID(collection_id), api_root_id=root_uuid, **fields)
+    session.add(collection)
+    session.commit()
+    return collection
+
+
+def server_main(argv):
+    """Entry point of the "_server" helper: COMMAND ARGS..."""
+    from opentaxii.cli import app
+
     command, args = argv[0], argv[1:]
     server = app.taxii_server
-    if server.servers.taxii2 is None:
-        sys.exit("TAXII 2 is disabled in the server configuration")
-    api = server.servers.taxii2.persistence.api
-    session = api.db.session
+    api = taxii2_api(server)
     password = os.environ.get("OTCTL_PASSWORD", "")
-
-    def object_counts():
-        model = taxii2models.STIXObject
-        query = session.query(model.collection_id, func.count()).group_by(model.collection_id)
-        return {str(collection_id): count for collection_id, count in query.all()}
 
     with app.app_context():
         if command == "auth-check":
@@ -901,7 +1217,7 @@ def server_main(argv):
 
         elif command == "collections":
             (root_id,) = args
-            counts = object_counts()
+            counts = object_counts(api)
             for collection in api.get_collections(uuid.UUID(root_id)):
                 print(
                     collection.id,
@@ -932,33 +1248,18 @@ def server_main(argv):
                         return
             if not title:
                 sys.exit("a title is needed to create a collection")
+            fields = {
+                "title": title,
+                "description": description or None,
+                "alias": alias or None,
+                "is_public": is_yes(public),
+                "is_public_write": is_yes(public_write),
+            }
             if collection_id:
-                model = taxii2models.Collection
-                other = session.query(model).filter(model.id == uuid.UUID(collection_id)).one_or_none()
-                if other is not None:
-                    sys.exit(f"collection {collection_id} already exists in API root {other.api_root_id}")
-                obj = model(
-                    id=uuid.UUID(collection_id),
-                    api_root_id=root_uuid,
-                    title=title,
-                    description=description or None,
-                    alias=alias or None,
-                    is_public=is_yes(public),
-                    is_public_write=is_yes(public_write),
-                )
-                session.add(obj)
-                session.commit()
-                print(obj.id, "created", title)
+                created = add_collection_with_id(api, collection_id, root_uuid, **fields)
             else:
-                created = api.add_collection(
-                    api_root_id=root_uuid,
-                    title=title,
-                    description=description or None,
-                    alias=alias or None,
-                    is_public=is_yes(public),
-                    is_public_write=is_yes(public_write),
-                )
-                print(created.id, "created", title)
+                created = api.add_collection(api_root_id=root_uuid, **fields)
+            print(created.id, "created", title)
 
         else:
             sys.exit(f"unknown helper command {command}")
@@ -1035,8 +1336,34 @@ NUMBER_KEYS = ("LISTEN_PORT", "WORKERS", "TIMEOUT", "MAX_CONTENT_LENGTH", "TLS_D
                "PUSH_BATCH", "HTTP_TIMEOUT", "LOG_KEEP")
 PATH_KEYS = ("INSTALL_DIR", "CONF_DIR", "DATA_DIR", "STATE_DIR", "LOG_DIR", "BACKUP_DIR")
 SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-POSITIVE = re.compile(r"[1-9][0-9]*")
 SAFE_PATH = re.compile(r"/[A-Za-z0-9._/-]+")
+TILDE = re.compile(r"~([A-Za-z0-9._-]*)(?=[/:\s]|$)")
+# The value install writes in opentaxii.yml until it has a real secret.
+SECRET_PLACEHOLDER = "__AUTH_SECRET__"
+
+
+class RemoteAuth(typing.NamedTuple):
+    """A value of REMOTE_AUTH."""
+
+    needs: tuple  # the settings it needs
+    refused: str  # likely cause when the remote server answers HTTP 401
+    credentials: typing.Callable  # Config -> {"headers": {...}} or {"username": ..., "password": ...}
+
+
+REMOTE_AUTHS = {
+    "bearer": RemoteAuth(
+        ("REMOTE_TOKEN",),
+        "the remote server refused REMOTE_TOKEN (OpenCTI: profile > API access shows the token)",
+        lambda cfg: {"headers": {"Authorization": "Bearer " + cfg.REMOTE_TOKEN}},
+    ),
+    "basic": RemoteAuth(
+        ("REMOTE_USER", "REMOTE_PASSWORD"),
+        "the remote server refused REMOTE_USER/REMOTE_PASSWORD (OpenCTI only accepts basic auth when enabled, "
+        "and prefers REMOTE_AUTH=bearer)",
+        lambda cfg: {"username": cfg.REMOTE_USER, "password": cfg.REMOTE_PASSWORD},
+    ),
+    "none": RemoteAuth((), "the remote server wants credentials: set REMOTE_AUTH", lambda cfg: {}),
+}
 
 
 class ConfigError(Exception):
@@ -1067,15 +1394,30 @@ def shell_expand(text, pos, values):
     raise ConfigError(f"${name} is not set")
 
 
+def expand_tilde(text, pos):
+    """~ or ~USER at TEXT[POS] -> (home directory, position after it); None
+    when bash leaves it as it is (unknown user, quoted characters)."""
+    match = TILDE.match(text, pos)
+    if not match:
+        return None
+    home = os.path.expanduser(match.group())
+    if home == match.group():
+        return None
+    return home, match.end()
+
+
 def shell_word(text, values):
     """The shell word at the start of TEXT -> (value, rest of TEXT). Quotes,
-    backslashes and $NAME work as in the shell."""
+    backslashes, $NAME and ~ work as in the value of a shell assignment."""
     out = []
     pos = 0
+    # bash expands ~ at the start of the value and after an unquoted colon.
+    tilde_here = True
     while pos < len(text):
         char = text[pos]
         if char in " \t":
             break
+        tilde_allowed, tilde_here = tilde_here, False
         if char == "\\":
             if pos + 1 >= len(text):
                 raise ConfigError("a value cannot continue on the next line")
@@ -1112,9 +1454,13 @@ def shell_word(text, values):
             out.append(value)
         elif char in "`;|&<>()":
             raise ConfigError(f"unsupported shell syntax {char!r}")
+        elif char == "~" and tilde_allowed and (expansion := expand_tilde(text, pos)):
+            value, pos = expansion
+            out.append(value)
         else:
             out.append(char)
             pos += 1
+            tilde_here = char == ":"
     return "".join(out), text[pos:]
 
 
@@ -1158,11 +1504,130 @@ def describe_secret(value):
 
 
 class Config:
-    """Settings, as strings: the defaults, then the configuration file, then
-    the derived values (VENV, SERVER_YML, UNIT_FILE)."""
+    """Settings, as strings: the defaults, then the configuration file at
+    PATH, then the derived values (VENV, SERVER_YML, UNIT_FILE)."""
 
-    def __init__(self, values):
+    def __init__(self, values, path=""):
         self.__dict__.update(values)
+        self.path = path
+
+    @classmethod
+    def parse(cls, text, path):
+        """(Config of TEXT, the file at PATH; the settings in it the script
+        does not know). Raises ConfigError."""
+        values = dict(CONFIG_DEFAULTS)
+        names = parse_config(text, values)
+        return cls(values, path), [name for name in names if name not in CONFIG_DEFAULTS]
+
+    def derive(self, script_dir):
+        """Fill in what the file leaves to the script."""
+        version = self.OPENTAXII_VERSION
+        self.OPENTAXII_PACKAGE = self.OPENTAXII_PACKAGE or (
+            f"https://github.com/MISP/OpenTAXII/releases/download/{version}/"
+            f"misp_opentaxii-{version}-py3-none-any.whl")
+        package = self.OPENTAXII_PACKAGE
+        if "://" not in package and not package.startswith("/") and package.endswith(".whl"):
+            self.OPENTAXII_PACKAGE = os.path.join(script_dir, package)
+        self.VENV = f"{self.INSTALL_DIR}/venv"
+        self.CLIENT_VENV = self.CLIENT_VENV or f"{self.INSTALL_DIR}/client"
+        self.SERVER_YML = f"{self.CONF_DIR}/opentaxii.yml"
+        self.UNIT_FILE = f"/etc/systemd/system/{self.SERVICE_NAME}.service"
+        self.TLS_CERT = self.TLS_CERT or f"{self.CONF_DIR}/tls/cert.pem"
+        self.TLS_KEY = self.TLS_KEY or f"{self.CONF_DIR}/tls/key.pem"
+        self.AUTH_DB_URL = self.AUTH_DB_URL or f"sqlite:///{self.DATA_DIR}/auth.db"
+        self.DATA_DB_URL = self.DATA_DB_URL or f"sqlite:///{self.DATA_DIR}/data.db"
+        if not self.LOCAL_URL:
+            scheme = "https" if is_yes(self.TLS) else "http"
+            host = self.LISTEN_ADDRESS
+            if host in ("0.0.0.0", "*", ""):
+                host = "127.0.0.1"
+            elif host in ("::", "[::]"):
+                host = "[::1]"
+            elif ":" in host:
+                host = f"[{host}]"
+            self.LOCAL_URL = f"{scheme}://{host}:{self.LISTEN_PORT}"
+        self.LOCAL_URL = self.LOCAL_URL.removesuffix("/")
+        if self.REMOTE_URL and not self.REMOTE_URL.endswith("/"):
+            self.REMOTE_URL += "/"
+
+    def problems(self):
+        """What is wrong with the settings: one line each."""
+        problems = []
+        for key in YES_NO_KEYS:
+            value = getattr(self, key)
+            if value.lower() not in ("yes", "y", "true", "1", "on", "no", "n", "false", "0", "off"):
+                problems.append(f"{key} must be yes or no, not '{value}'")
+        for key in NUMBER_KEYS:
+            if not POSITIVE.fullmatch(getattr(self, key)):
+                problems.append(f"{key} must be a positive number, not '{getattr(self, key)}'")
+        if self.PAGE_LIMIT and not POSITIVE.fullmatch(self.PAGE_LIMIT):
+            problems.append(f"PAGE_LIMIT must be empty or a positive number, not '{self.PAGE_LIMIT}'")
+        for key in ("LOCAL_ROOT_ID", "LOCAL_COLLECTION_ID"):
+            value = getattr(self, key)
+            if value and not is_uuid(value):
+                problems.append(f"{key} must be a UUID like 0b2f4c7e-8d1a-4e59-9c3b-5f6a7d8e9f01, not '{value}'")
+        if re.search(r"[\s/?#]", self.REMOTE_COLLECTION_ID):
+            problems.append(f"REMOTE_COLLECTION_ID must be a bare collection ID, not '{self.REMOTE_COLLECTION_ID}'")
+        for key in PATH_KEYS:
+            if not SAFE_PATH.fullmatch(getattr(self, key)):
+                problems.append(f"{key} must be an absolute path without spaces, not '{getattr(self, key)}'")
+        for key in ("SERVICE_NAME", "SERVICE_USER"):
+            if not re.fullmatch(r"[a-z_][a-z0-9_-]*", getattr(self, key)):
+                problems.append(f"{key} must be lowercase letters, digits, - or _, not '{getattr(self, key)}'")
+        if self.TAXII_CLIENT not in ("cabby", "curl"):
+            problems.append(f"TAXII_CLIENT must be cabby or curl, not '{self.TAXII_CLIENT}'")
+        if not SAFE_PATH.fullmatch(self.CLIENT_VENV):
+            problems.append(f"CLIENT_VENV must be an absolute path without spaces, not '{self.CLIENT_VENV}'")
+        if self.REMOTE_AUTH not in REMOTE_AUTHS:
+            problems.append(f"REMOTE_AUTH must be {', '.join(list(REMOTE_AUTHS)[:-1])} or {list(REMOTE_AUTHS)[-1]}, "
+                            f"not '{self.REMOTE_AUTH}'")
+        if self.REMOTE_URL and not re.match(r"https?://", self.REMOTE_URL):
+            problems.append(f"REMOTE_URL must start with https:// or http://, not '{self.REMOTE_URL}'")
+        if self.REMOTE_CA and not os.access(self.REMOTE_CA, os.R_OK):
+            problems.append(f"REMOTE_CA file not readable: {self.REMOTE_CA}")
+        return problems
+
+    def lines(self):
+        """The settings as "KEY value" lines, secrets hidden."""
+        lines = [f"{'config file':<30} {self.path}"]
+        for key in CONFIG_DEFAULTS:
+            value = getattr(self, key)
+            if key in SECRET_KEYS:
+                value = describe_secret(value)
+            elif key.endswith("_DB_URL"):
+                value = re.sub(r"(://[^/:@]+:)[^@/]+@", r"\1***@", value, count=1)
+            lines.append(f"{key:<30} {value}")
+        for key in ("VENV", "SERVER_YML", "UNIT_FILE"):
+            lines.append(f"{'(derived) ' + key:<30} {getattr(self, key)}")
+        return lines
+
+    def server_secret(self):
+        """The token signing secret in SERVER_YML; "" when it has none or
+        cannot be read."""
+        try:
+            with open(self.SERVER_YML) as stream:
+                for line in stream:
+                    match = re.fullmatch(r'\s*secret:\s*"?([^"]*)"?\s*', line.rstrip("\n"))
+                    if match:
+                        return "" if match.group(1) == SECRET_PLACEHOLDER else match.group(1)
+        except OSError:
+            pass
+        return ""
+
+    def secrets(self):
+        """Values no output may show: the secrets of the configuration, and
+        the token signing secret install wrote in SERVER_YML."""
+        values = [getattr(self, key) for key in SECRET_KEYS] + [self.server_secret()]
+        return [value for value in values if value]
+
+    def remote_credentials(self):
+        """How requests to the remote server authenticate: {"headers": ...}
+        or {"username": ..., "password": ...}, or {}."""
+        return REMOTE_AUTHS[self.REMOTE_AUTH].credentials(self)
+
+    @property
+    def databases(self):
+        return f"{self.AUTH_DB_URL} {self.DATA_DB_URL}"
 
 
 # ---------------------------------------------------------------------------
@@ -1219,6 +1684,35 @@ def make_dir(path, owner=None, group=None, mode=None):
         os.chmod(path, mode)
 
 
+def is_writable_dir(path):
+    """PATH exists, or can be created, and this user may write to it."""
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return False
+    return os.access(path, os.W_OK)
+
+
+def user_state_dir(*names):
+    """$XDG_STATE_HOME/opentaxii-ctl/NAMES (~/.local/state by default)."""
+    home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(home, "opentaxii-ctl", *names)
+
+
+def open_private(path, mode="w", **kwargs):
+    """open(PATH, MODE) for a file only its owner may read: created with mode
+    0600, and set to 0600 when it exists. MODE: w, a, wb or ab."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode.startswith("a") else os.O_TRUNC)
+    descriptor = os.open(path, flags, 0o600)
+    os.fchmod(descriptor, 0o600)
+    return os.fdopen(descriptor, mode, **kwargs)
+
+
+def state_file(state_dir, kind, key):
+    """Path of the KIND state file for KEY in STATE_DIR."""
+    return f"{state_dir}/{kind}-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+
+
 def user_exists(name):
     try:
         pwd.getpwnam(name)
@@ -1244,18 +1738,86 @@ def curl_quote(value):
 yaml_quote = curl_quote
 
 
-class HttpResult:
-    """The last HTTP request made with curl, or what the TAXII client saw.
-    code is "000" when no complete response arrived."""
+def nonempty(path):
+    return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 0
 
-    def __init__(self):
-        self.code = "000"
-        self.time = ""
-        self.up = ""
-        self.down = ""
-        self.err = ""
-        self.ctype = ""
+
+def read_fields(text, count):
+    """Like the shell's read: COUNT fields of the first line of TEXT, the
+    last one taking the rest of the line; "" for missing fields."""
+    line = text.split("\n", 1)[0]
+    fields = line.split(None, count - 1)
+    if fields:
+        fields[-1] = fields[-1].strip()
+    return fields + [""] * (count - len(fields))
+
+
+def sqlite_backup(source, target):
+    import sqlite3
+
+    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    try:
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+def exit_code(code):
+    """SystemExit.code -> exit status."""
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return code
+    print(code, file=sys.stderr)
+    return 1
+
+
+def print_usage_error(prog, message):
+    print(f'{prog}: {message}\nRun "{prog} help" for usage.', file=sys.stderr)
+
+
+class TraceRepr(reprlib.Repr):
+    """Function arguments for the -d trace: short, with the secrets redacted
+    before they are shortened (a shortened secret would no longer match)."""
+
+    def __init__(self, redact):
+        super().__init__()
+        self.maxstring = self.maxother = 120
+        self.redact = redact
+
+    def repr_str(self, value, level):
+        return super().repr_str(self.redact(value), level)
+
+    def repr_instance(self, value, level):
+        try:
+            text = self.redact(builtins.repr(value))
+        except Exception:
+            return f"<{type(value).__name__} instance at {id(value):#x}>"
+        if len(text) > self.maxother:
+            head = (self.maxother - 3) // 2
+            text = text[:head] + "..." + text[len(text) - (self.maxother - 3 - head):]
+        return text
+
+
+class HttpResult:
+    """The last HTTP request made with curl, or what the TAXII client saw."""
+
+    def __init__(self, code=None, error="", content_type=""):
+        self.code = code  # None when no complete answer arrived
+        self.seconds = None
+        self.sent = 0
+        self.received = 0
+        self.error = error
+        self.content_type = content_type
         self.headers = ""
+
+    @property
+    def answered(self):
+        return self.code is not None
 
     def header(self, name):
         """A response header, or ""."""
@@ -1267,78 +1829,293 @@ class HttpResult:
         return value
 
 
-class PullOptions:
-    """Options of sync, copy and pull."""
+# ---------------------------------------------------------------------------
+# The two sides: the local OpenTAXII and the remote TAXII server
+# ---------------------------------------------------------------------------
 
-    def __init__(self):
-        self.limit = ""
-        self.added_after = ""
-        self.next = ""
-        self.max_pages = 0
-        self.match = []
-        self.full = False
-        self.precheck = False
-        self.strict = False
-        self.skip_refused_option = ""
+SIDES = ("local", "remote")
+
+
+class Side:
+    """One end of the TAXII requests: what the configuration says about it,
+    what the run found out (API root, collection), and the likely causes of
+    failures that depend on it. LocalSide and RemoteSide fill them in."""
+
+    name = ""
+    settings = ""  # prefix of its settings: LOCAL or REMOTE
+    must_write = False  # check: the account must be able to write
+    discovers_root = False  # without a configured API root, ask discovery
+
+    def __init__(self, cfg, invoked_as):
+        self.cfg = cfg
+        self.invoked_as = invoked_as
+        self.root_url = ""
+        self.collection_id = ""
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def collection_url(self):
+        return resource_url(self.root_url, "collection", self.collection_id)
+
+    def ref(self):
+        return CollectionRef(self.name, self.root_url, self.collection_id)
+
+    def profile(self, anonymous=False):
+        """Name of the credentials of a request to this side, in the curl
+        and client configurations."""
+        return f"{self.name}-anon" if anonymous else self.name
+
+    @property
+    def configured_collection(self):
+        """(ID, title) of the collection the configuration names."""
+        cfg, prefix = self.cfg, self.settings
+        return getattr(cfg, f"{prefix}_COLLECTION_ID"), getattr(cfg, f"{prefix}_COLLECTION_TITLE")
+
+
+class LocalSide(Side):
+    name = "local"
+    settings = "LOCAL"
+    must_write = True
+    discovers_root = True
+
+    def __init__(self, cfg, invoked_as):
+        super().__init__(cfg, invoked_as)
+        if cfg.LOCAL_ROOT_ID:
+            self.root_url = f"{cfg.LOCAL_URL}/taxii2/{cfg.LOCAL_ROOT_ID}/"
+
+    @property
+    def url(self):
+        return self.cfg.LOCAL_URL
+
+    @property
+    def discovery_url(self):
+        return f"{self.cfg.LOCAL_URL}/taxii2/"
+
+    @property
+    def label(self):
+        return f"local OpenTAXII ({self.cfg.LOCAL_URL})"
+
+    def config_problem(self):
+        """What stops the script from using this side; "" if nothing."""
+        if not self.cfg.LOCAL_PASSWORD or self.cfg.LOCAL_PASSWORD == "change-me":
+            return f"LOCAL_PASSWORD is not set in {self.cfg.path}"
+        return ""
+
+    def unreachable_hint(self):
+        me = self.invoked_as
+        return f"nothing listens on {self.cfg.LOCAL_URL}: see '{me} status' and '{me} logs'"
+
+    def tls_hint(self):
+        return (f"TLS check failed: {self.cfg.TLS_CERT} must be the server certificate and cover the host in "
+                f"{self.cfg.LOCAL_URL}")
+
+    def unauthorized_hint(self):
+        me = self.invoked_as
+        return (f"wrong LOCAL_USER or LOCAL_PASSWORD: '{me} check local' compares the password with the "
+                f"server database, '{me} setup' stores the config password")
+
+    def gateway_hint(self, code):
+        return (f"a proxy in front of the local server gave up waiting (HTTP {code}): '{self.invoked_as} logs' "
+                "shows whether gunicorn hit TIMEOUT; smaller pages (--limit, --batch for push) help")
+
+    def server_error_hint(self):
+        return f"server error: '{self.invoked_as} logs' shows the Python traceback"
+
+    def write_hint(self):
+        return f"LOCAL_USER must be an admin: run '{self.invoked_as} setup'"
+
+
+class RemoteSide(Side):
+    name = "remote"
+    settings = "REMOTE"
+
+    def __init__(self, cfg, invoked_as):
+        super().__init__(cfg, invoked_as)
+        self.root_url = cfg.REMOTE_URL
+
+    @property
+    def url(self):
+        return self.cfg.REMOTE_URL
+
+    @property
+    def label(self):
+        return f"remote TAXII server ({self.cfg.REMOTE_URL.split('/taxii')[0]})"
+
+    def config_problem(self):
+        """What stops the script from using this side; "" if nothing."""
+        cfg = self.cfg
+        if not cfg.REMOTE_URL:
+            return f"REMOTE_URL is not set in {cfg.path}"
+        if "example." in cfg.REMOTE_URL:
+            return f"REMOTE_URL still has the example value in {cfg.path}"
+        if not cfg.REMOTE_COLLECTION_ID and not cfg.REMOTE_COLLECTION_TITLE:
+            return f"set REMOTE_COLLECTION_ID (or REMOTE_COLLECTION_TITLE) in {cfg.path}"
+        missing = [key for key in REMOTE_AUTHS[cfg.REMOTE_AUTH].needs
+                   if getattr(cfg, key) in ("", "change-me")]
+        if missing:
+            return f"REMOTE_AUTH={cfg.REMOTE_AUTH} but {' or '.join(missing)} is not set in {cfg.path}"
+        return ""
+
+    def unreachable_hint(self):
+        return "the remote port is closed or filtered"
+
+    def tls_hint(self):
+        return ("TLS check failed: set REMOTE_CA to the CA certificate of the remote server "
+                "(REMOTE_INSECURE=yes skips the check, for tests only)")
+
+    def unauthorized_hint(self):
+        return REMOTE_AUTHS[self.cfg.REMOTE_AUTH].refused
+
+    def gateway_hint(self, code):
+        return (f"a proxy in front of the remote TAXII server gave up waiting for it (HTTP {code}): ask for "
+                "smaller pages with --limit (--batch for push), or retry later")
+
+    def server_error_hint(self):
+        return "remote server error: retry later, or ask for smaller pages with --limit"
+
+    def write_hint(self):
+        return ""
+
+
+class Watermark:
+    """Where sync and copy start reading: after the date_added of the last
+    object a complete run read. One file per source collection, destination
+    collection and set of --match filters, in STATE_DIR."""
+
+    def __init__(self, state_dir, source_url, destination_url, matches):
+        key = f"source={source_url}\ndestination={destination_url}"
+        for match in sorted(matches):
+            if match:
+                key += f"\nmatch={match}"
+        self.key = key
+        self.path = state_file(state_dir, "watermark", key)
+        self.saved = ""
+        if os.path.isfile(self.path):
+            with open(self.path) as stream:
+                for line in stream:
+                    if line.startswith("added_after="):
+                        self.saved = line.rstrip("\n").removeprefix("added_after=")
+        self.base = self.saved  # the next watermark is never earlier
+        self.may_move = True
+        self.moved = False
+
+    def next(self, stats):
+        """Where the run that made STATS says the next one starts."""
+        return next_watermark(self.base, stats.read, stats.first_date, [stats.newest])
+
+    def store(self, value, command):
+        with open(f"{self.path}.tmp", "w") as stream:
+            stream.write("# opentaxii-ctl watermark: sync and copy read objects added after added_after.\n"
+                         "# Delete this file, or run with --full, to read every object again.\n"
+                         f"{self.key}\nadded_after={value}\n"
+                         f"saved={time.strftime('%Y-%m-%d %H:%M:%S %z')} by {command}\n")
+        os.replace(f"{self.path}.tmp", self.path)
+        self.moved = True
+
+
+class TransferReport:
+    """The report of a transfer (see "Moving objects") for a run: messages
+    go to its output, the rest to its state. PREFIX: the command that goes
+    on with the transfer."""
+
+    def __init__(self, ctl, prefix):
+        self.ctl = ctl
+        self.prefix = prefix
+        self.info = ctl.info
+        self.ok = ctl.ok
+        self.warn = ctl.warn
+        self.detail = ctl.detail
+
+    def resume(self, args):
+        self.ctl.resume_hint = f"{self.prefix} {args}" if args else ""
+
+    def continue_with(self, args):
+        self.ctl.info(f"continue with: {self.prefix} {args}")
+
+    def rejects(self, path):
+        self.ctl.rejects = path
+
+    def totals(self, stats):
+        self.ctl.totals = stats
+
+
+class CurlCollection:
+    """A collection endpoint (see "Moving objects") reached with curl,
+    through the HTTP requests of a run (Ctl.http)."""
+
+    def __init__(self, ctl, side):
+        self.ctl = ctl
+        self.side = side
+        self.name = side.name
+        self.url = f"{side.collection_url}objects/"
+
+    def pages(self, options, report):
+        ctl, side = self.ctl, self.side
+        token = options.next
+        number = 0
+        while True:
+            number += 1
+            result = ctl.http(side, "GET", self.url, query=options.query(token))
+            if result.code != 200:
+                ctl.http_fail(side, f"page {number}: pull from {side}")
+                raise SystemExit(1)
+            try:
+                objects, more, new_token = parse_page(ctl.body)
+            except TaxiiError as error:
+                ctl.err(str(error))
+                ctl.die(f"page {number}: cannot read the answer of the {side} server")
+            yield Page(objects, more, new_token or "", result.seconds or 0.0, result.received,
+                       result.header("X-TAXII-Date-Added-Last"), result.header("Date"))
+            if not more:
+                return
+            if not new_token:
+                report.warn(f"the {side} server says there are more objects but sent no 'next' token: stopping")
+                return
+            if new_token == token:
+                report.warn(f"the {side} server sent the same 'next' token twice: stopping")
+                return
+            token = new_token
+
+    def add(self, objects, what, refusable):
+        ctl = self.ctl
+        result = ctl.http(self.side, "POST", self.url, body=json.dumps({"objects": objects}).encode())
+        if refusable and result.code in (400, 422):
+            raise Refusal(result.code, error_message(ctl.body))
+        if result.code not in (200, 201, 202):
+            ctl.http_fail(self.side, what)
+            if result.code in (400, 422):
+                ctl.hint("without --strict, the script retries the page object by object and skips the invalid ones")
+            raise SystemExit(1)
+        try:
+            return parse_status(ctl.body)
+        except (TaxiiError, ValueError, TypeError, AttributeError):
+            ctl.warn(f"{what}: the {self.side} server accepted the request (HTTP {result.code}) "
+                     "but its answer is not a TAXII status")
+            return None
 
 
 # ---------------------------------------------------------------------------
-# One run of the script
+# One run of the script. Ctl puts together the parts below, one per area;
+# they share the state Ctl.__init__ sets up.
 # ---------------------------------------------------------------------------
 
+# Likely causes of HTTP errors that do not depend on the side.
+HTTP_HINTS = {
+    400: "the server rejected the request: one invalid STIX object rejects the whole page on OpenTAXII",
+    403: "authenticated, but this account may not use this collection or API root",
+    406: f"the server refused 'Accept: {TAXII_MT}': not a TAXII 2.1 endpoint, or a proxy changes the headers",
+    413: ("request too big: lower PUSH_BATCH or PAGE_LIMIT (--limit), or raise MAX_CONTENT_LENGTH and the proxy "
+          "body size limit"),
+    415: f"the server refused 'Content-Type: {TAXII_MT}'",
+    422: "the server could not process the objects: see the message above",
+}
 
-class Ctl:
-    """One run: configuration, log, temporary files, and the state the steps
-    share. Methods named cmd_* are the commands."""
 
-    def __init__(self, options):
-        self.me = sys.argv[0]
-        self.prog = os.path.basename(self.me)
-        self.script_path = os.path.realpath(__file__)
-        self.script_dir = os.path.dirname(self.script_path)
-        self.config_path = options.config or ""
-        self.verbose = options.verbose
-        self.debug = options.debug
-        self.assume_yes = options.yes
-        self.force_curl = options.curl
-        self.command = options.command
-        self.step_name = "start"
-        self.start_time = self.step_start = time.monotonic()
-        self.log_path = ""
-        self.log_stream = None
-        self.tmp = ""
-        self.lock_stream = None
-        self.resume_hint = ""
-        self.secrets = []
-        self.cfg = Config(CONFIG_DEFAULTS)
-        self.client_mode = ""
-        self.root_url = {}
-        self.collection_id = {}
-        self.collection_url = {}
-        self.last = HttpResult()
-        self.body = b""
-        self.fetch_via = ""
-        self.client_err = ""
-        self.client_ok = ""
-        self.client_http_warned = set()
-        self.check_failed = 0
-        self.run_out = ""
-        self.server_out = ""
-        self.setup_root = ""
-        self.setup_collection = ""
-        # Transfers
-        self.pull = PullOptions()
-        self.pull_complete = False
-        self.skip_known = False
-        self.rejects = ""
-        self.refused_index = ""
-        self.state_ok = False
-        self.wm_file = self.wm_key = self.wm_saved = self.wm_base = self.wm_date = ""
-        self.wm_save = self.wm_moved = False
-        self.wm_stamps = []
-        self.totals = TransferStats()
-
-    # -- Output, logging and redaction ---------------------------------------
+class Output:
+    """Terminal, log file and -d trace, secrets redacted; steps, failed
+    checks, and the end of a failed run."""
 
     def redact(self, text):
         """Every configured secret becomes ***, and passwords in URLs
@@ -1399,8 +2176,7 @@ class Ctl:
         raise SystemExit(1)
 
     def usage_error(self, message):
-        print(f'{self.prog}: {message}\nRun "{self.prog} help" for usage.', file=sys.stderr)
-        raise SystemExit(2)
+        raise UsageError(message)
 
     def detail(self, message):
         """Log file only (terminal too with -v)."""
@@ -1442,239 +2218,11 @@ class Ctl:
         if self.log_stream:
             self.detail_text("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
 
-    def finish(self, rc):
-        """End of the run: result line, temporary files."""
-        sys.settrace(None)
-        if self.log_path:
-            self.detail(f"step took {int(time.monotonic() - self.step_start)}s")
-            total = int(time.monotonic() - self.start_time)
-            if rc == 0:
-                self.emit("DONE", C_GREEN, f"{self.command} finished in {total}s")
-            else:
-                if rc in (130, 143):
-                    self.emit("FAIL", C_RED, f"{self.command} interrupted in step '{self.step_name}'")
-                else:
-                    self.emit("FAIL", C_RED, f"{self.command} failed in step '{self.step_name}' "
-                                             f"(exit {rc}) after {total}s")
-                if self.resume_hint:
-                    self.hint(f"resume with: {self.resume_hint}")
-                print(f"  log:     {self.log_path}\n  support: {self.me} report", file=sys.stderr)
-        if self.tmp and os.path.isdir(self.tmp):
-            shutil.rmtree(self.tmp, ignore_errors=True)
-
-    # -- Configuration -------------------------------------------------------
-
-    def load_config(self):
-        path = (self.config_path or os.environ.get("OPENTAXII_CTL_CONFIG")
-                or os.path.join(self.script_dir, "opentaxii-ctl.conf"))
-        if not os.path.isfile(path):
-            self.die(f"configuration file not found: {path}",
-                     f"copy opentaxii-ctl.conf.example to {self.script_dir}/opentaxii-ctl.conf "
-                     "and edit it, or pass -c FILE")
-        path = self.config_path = os.path.realpath(path)
-        with open(path, "rb") as stream:
-            raw = stream.read()
-        if b"\r" in raw:
-            self.die(f"{path} has Windows line endings: passwords would end with a hidden carriage return",
-                     f"fix with: sed -i 's/\\r$//' {path}")
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as error:
-            self.die(f"{path} is not UTF-8 text ({error})")
-        values = dict(CONFIG_DEFAULTS)
-        try:
-            names = parse_config(text, values)
-        except ConfigError as error:
-            self.die(f"cannot read {path}: {error}",
-                     "shell syntax: KEY=value; quote values that hold spaces or $ ` \" \\ "
-                     "with single quotes: LOCAL_PASSWORD='p@ss $word'")
-        # Settings in the file that the script does not know: typos.
-        for name in names:
-            if name not in CONFIG_DEFAULTS:
-                self.warn(f"unknown setting {name} in {path} (typo?)")
-        c = self.cfg = Config(values)
-
-        # Derived values.
-        version = c.OPENTAXII_VERSION
-        c.OPENTAXII_PACKAGE = c.OPENTAXII_PACKAGE or (
-            f"https://github.com/MISP/OpenTAXII/releases/download/{version}/"
-            f"misp_opentaxii-{version}-py3-none-any.whl")
-        package = c.OPENTAXII_PACKAGE
-        if "://" not in package and not package.startswith("/") and package.endswith(".whl"):
-            c.OPENTAXII_PACKAGE = os.path.join(self.script_dir, package)
-        c.VENV = f"{c.INSTALL_DIR}/venv"
-        c.CLIENT_VENV = c.CLIENT_VENV or f"{c.INSTALL_DIR}/client"
-        self.client_mode = "curl" if self.force_curl else c.TAXII_CLIENT
-        c.SERVER_YML = f"{c.CONF_DIR}/opentaxii.yml"
-        c.UNIT_FILE = f"/etc/systemd/system/{c.SERVICE_NAME}.service"
-        c.TLS_CERT = c.TLS_CERT or f"{c.CONF_DIR}/tls/cert.pem"
-        c.TLS_KEY = c.TLS_KEY or f"{c.CONF_DIR}/tls/key.pem"
-        c.AUTH_DB_URL = c.AUTH_DB_URL or f"sqlite:///{c.DATA_DIR}/auth.db"
-        c.DATA_DB_URL = c.DATA_DB_URL or f"sqlite:///{c.DATA_DIR}/data.db"
-        if not c.LOCAL_URL:
-            scheme = "https" if is_yes(c.TLS) else "http"
-            host = c.LISTEN_ADDRESS
-            if host in ("0.0.0.0", "*", ""):
-                host = "127.0.0.1"
-            elif host in ("::", "[::]"):
-                host = "[::1]"
-            elif ":" in host:
-                host = f"[{host}]"
-            c.LOCAL_URL = f"{scheme}://{host}:{c.LISTEN_PORT}"
-        c.LOCAL_URL = c.LOCAL_URL.removesuffix("/")
-        if c.REMOTE_URL and not c.REMOTE_URL.endswith("/"):
-            c.REMOTE_URL += "/"
-
-        # Validation: collect every problem, then stop once.
-        problems = []
-        for key in YES_NO_KEYS:
-            value = getattr(c, key)
-            if value.lower() not in ("yes", "y", "true", "1", "on", "no", "n", "false", "0", "off"):
-                problems.append(f"{key} must be yes or no, not '{value}'")
-        for key in NUMBER_KEYS:
-            if not POSITIVE.fullmatch(getattr(c, key)):
-                problems.append(f"{key} must be a positive number, not '{getattr(c, key)}'")
-        if c.PAGE_LIMIT and not POSITIVE.fullmatch(c.PAGE_LIMIT):
-            problems.append(f"PAGE_LIMIT must be empty or a positive number, not '{c.PAGE_LIMIT}'")
-        for key in ("LOCAL_ROOT_ID", "LOCAL_COLLECTION_ID"):
-            value = getattr(c, key)
-            if value and not is_uuid(value):
-                problems.append(f"{key} must be a UUID like 0b2f4c7e-8d1a-4e59-9c3b-5f6a7d8e9f01, not '{value}'")
-        if re.search(r"[\s/?#]", c.REMOTE_COLLECTION_ID):
-            problems.append(f"REMOTE_COLLECTION_ID must be a bare collection ID, not '{c.REMOTE_COLLECTION_ID}'")
-        for key in PATH_KEYS:
-            if not SAFE_PATH.fullmatch(getattr(c, key)):
-                problems.append(f"{key} must be an absolute path without spaces, not '{getattr(c, key)}'")
-        for key in ("SERVICE_NAME", "SERVICE_USER"):
-            if not re.fullmatch(r"[a-z_][a-z0-9_-]*", getattr(c, key)):
-                problems.append(f"{key} must be lowercase letters, digits, - or _, not '{getattr(c, key)}'")
-        if c.TAXII_CLIENT not in ("cabby", "curl"):
-            problems.append(f"TAXII_CLIENT must be cabby or curl, not '{c.TAXII_CLIENT}'")
-        if not SAFE_PATH.fullmatch(c.CLIENT_VENV):
-            problems.append(f"CLIENT_VENV must be an absolute path without spaces, not '{c.CLIENT_VENV}'")
-        if c.REMOTE_AUTH not in ("bearer", "basic", "none"):
-            problems.append(f"REMOTE_AUTH must be bearer, basic or none, not '{c.REMOTE_AUTH}'")
-        if c.REMOTE_URL and not re.match(r"https?://", c.REMOTE_URL):
-            problems.append(f"REMOTE_URL must start with https:// or http://, not '{c.REMOTE_URL}'")
-        if c.REMOTE_CA and not os.access(c.REMOTE_CA, os.R_OK):
-            problems.append(f"REMOTE_CA file not readable: {c.REMOTE_CA}")
-        if problems:
-            for problem in problems:
-                self.err(f"config: {problem}")
-            self.die(f"fix {path} and run again")
-
-        self.secrets = [getattr(c, key) for key in SECRET_KEYS if getattr(c, key)]
-
-    def config_lines(self):
-        c = self.cfg
-        lines = [f"{'config file':<30} {self.config_path}"]
-        for key in CONFIG_DEFAULTS:
-            value = getattr(c, key)
-            if key in SECRET_KEYS:
-                value = describe_secret(value)
-            elif key.endswith("_DB_URL"):
-                value = re.sub(r"(://[^/:@]+:)[^@/]+@", r"\1***@", value, count=1)
-            lines.append(f"{key:<30} {value}")
-        for label, value in (("(derived) VENV", c.VENV), ("(derived) SERVER_YML", c.SERVER_YML),
-                             ("(derived) UNIT_FILE", c.UNIT_FILE),
-                             ("(this run) TAXII requests", self.client_mode)):
-            lines.append(f"{label:<30} {value}")
-        return lines
-
-    def side_config_problem(self, side):
-        """What stops a side (local or remote) from being used; "" if nothing."""
-        c = self.cfg
-        if side == "local":
-            if not c.LOCAL_PASSWORD or c.LOCAL_PASSWORD == "change-me":
-                return f"LOCAL_PASSWORD is not set in {self.config_path}"
-        elif side == "remote":
-            if not c.REMOTE_URL:
-                return f"REMOTE_URL is not set in {self.config_path}"
-            if "example." in c.REMOTE_URL:
-                return f"REMOTE_URL still has the example value in {self.config_path}"
-            if not c.REMOTE_COLLECTION_ID and not c.REMOTE_COLLECTION_TITLE:
-                return f"set REMOTE_COLLECTION_ID (or REMOTE_COLLECTION_TITLE) in {self.config_path}"
-            if c.REMOTE_AUTH == "bearer" and (not c.REMOTE_TOKEN or c.REMOTE_TOKEN == "change-me"):
-                return f"REMOTE_AUTH=bearer but REMOTE_TOKEN is not set in {self.config_path}"
-            if c.REMOTE_AUTH == "basic" and (not c.REMOTE_USER or not c.REMOTE_PASSWORD):
-                return f"REMOTE_AUTH=basic but REMOTE_USER or REMOTE_PASSWORD is not set in {self.config_path}"
-        return ""
-
-    def need_side(self, side):
-        problem = self.side_config_problem(side)
-        if problem:
-            self.die(problem)
-
-    # -- Running things ------------------------------------------------------
-
-    def init_run(self):
-        c = self.cfg
-        self.tmp = tempfile.mkdtemp(prefix="opentaxii-ctl.")
-        try:
-            os.makedirs(c.LOG_DIR, exist_ok=True)
-            writable = os.access(c.LOG_DIR, os.W_OK)
-        except OSError:
-            writable = False
-        if not writable:
-            state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-            c.LOG_DIR = f"{state_home}/opentaxii-ctl"
-            try:
-                os.makedirs(c.LOG_DIR, exist_ok=True)
-            except OSError:
-                c.LOG_DIR = f"{tempfile.gettempdir()}/opentaxii-ctl-{os.geteuid()}"
-                os.makedirs(c.LOG_DIR, exist_ok=True)
-        os.chmod(c.LOG_DIR, 0o700)
-        self.log_path = f"{c.LOG_DIR}/{stamp_now()}-{self.command}.log"
-        descriptor = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.chmod(self.log_path, 0o600)
-        self.log_stream = os.fdopen(descriptor, "a")
-        latest = f"{c.LOG_DIR}/latest.log"
-        link = f"{latest}.{os.getpid()}"
-        os.symlink(os.path.basename(self.log_path), link)
-        os.replace(link, latest)
-        # Keep the newest LOG_KEEP run logs (and their traces).
-        for old in self.run_logs()[int(c.LOG_KEEP):]:
-            for path in (old, old.removesuffix(".log") + ".trace"):
-                if os.path.lexists(path):
-                    os.remove(path)
-
-        release = os_release()
-        system = release.get("PRETTY_NAME") or " ".join(os.uname()[i] for i in (0, 2))
-        self.log_stream.write(
-            f"# opentaxii-ctl {CTL_VERSION}, {file_sha256(self.script_path)[:16]}\n"
-            f"# command: {self.redact(shlex.join([self.prog] + sys.argv[1:]))}\n"
-            f"# user: {pwd.getpwuid(os.geteuid()).pw_name}, host: {socket.gethostname()}, pwd: {os.getcwd()}\n"
-            f"# system: {system}, python {sys.version.split()[0]}\n"
-        )
-        for line in self.config_lines():
-            self.log_stream.write(f"# {line}\n")
-        self.log_stream.flush()
-
-        if self.debug:
-            trace = self.log_path.removesuffix(".log") + ".trace"
-            self.info(f"debug trace: {trace}")
-            self.start_trace(trace)
-        self.write_curl_configs()
-        self.write_client_config()
-
-    def run_logs(self):
-        """Run logs in LOG_DIR, newest first."""
-        try:
-            names = os.listdir(self.cfg.LOG_DIR)
-        except OSError:
-            return []
-        paths = [os.path.join(self.cfg.LOG_DIR, name) for name in names
-                 if name.endswith(".log") and "-" in name and not os.path.islink(os.path.join(self.cfg.LOG_DIR, name))]
-        return sorted(paths, key=lambda path: os.path.getmtime(path), reverse=True)
-
     def start_trace(self, path):
         """-d: every call of a function of this script, with its arguments,
-        goes to PATH."""
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.chmod(path, 0o600)
-        stream = os.fdopen(descriptor, "a", buffering=1)
-        short = reprlib.Repr()
-        short.maxstring = short.maxother = 120
+        secrets redacted, goes to PATH."""
+        stream = open_private(path, "a", buffering=1)
+        short = TraceRepr(self.redact)
         filename = __file__
 
         def tracer(frame, event, arg):
@@ -1687,6 +2235,11 @@ class Ctl:
             return None
 
         sys.settrace(tracer)
+
+
+class Processes:
+    """External commands, the "_server" helper, files the script installs,
+    the lock and confirmations."""
 
     def lock(self):
         """One install or removal at a time."""
@@ -1751,6 +2304,22 @@ class Ctl:
             self.print_indented(last_lines(self.run_out, 25))
             raise SystemExit(1)
 
+    def must_output(self, *cmd):
+        """Standard output of CMD; stop when it fails."""
+        try:
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, errors="replace")
+        except OSError as error:
+            self.die(f"cannot run {cmd[0]}: {error.strerror}")
+        if proc.returncode != 0:
+            self.err(f"{shlex.join(cmd)} exited with code {proc.returncode}; end of its output:")
+            self.print_indented(last_lines(proc.stderr, 15))
+            raise SystemExit(1)
+        return proc.stdout.rstrip("\n")
+
+    def python_version(self, python):
+        return self.must_output(python, "-c", 'import sys; print("%d.%d.%d" % sys.version_info[:3])')
+
     def safe_rm(self, path):
         """rm -rf, refusing paths that cannot be ours."""
         target = path.removesuffix("/")
@@ -1788,8 +2357,7 @@ class Ctl:
             else:
                 self.ok(f"{target} created")
             new = f"{target}.tmp"
-            descriptor = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, "w") as stream:
+            with open_private(new) as stream:
                 stream.write(content)
             shutil.chown(new, owner, group)
             os.chmod(new, mode)
@@ -1809,11 +2377,11 @@ class Ctl:
     def server_py(self, *args):
         """Run the "_server" helper; its output goes to self.server_out.
         Returns False after printing why it failed."""
-        c = self.cfg
-        python = f"{c.VENV}/bin/python"
+        cfg = self.cfg
+        python = f"{cfg.VENV}/bin/python"
         if not os.access(python, os.X_OK):
             self.err(f"OpenTAXII is not installed: {python} missing")
-            self.hint(f"run: {self.me} install")
+            self.hint(f"run: {self.invoked_as} install")
             return False
         if os.geteuid() != 0:
             self.err("server-side checks need root")
@@ -1822,10 +2390,10 @@ class Ctl:
         # The service user may not be able to read this script: its source
         # goes through standard input. The password goes through the
         # environment, not the command line.
-        env = dict(os.environ, OPENTAXII_CONFIG=c.SERVER_YML, OTCTL_PASSWORD=c.LOCAL_PASSWORD)
+        env = dict(os.environ, OPENTAXII_CONFIG=cfg.SERVER_YML, OTCTL_PASSWORD=cfg.LOCAL_PASSWORD)
         with open(self.script_path, "rb") as source:
             proc = subprocess.run(
-                ["runuser", "-u", c.SERVICE_USER, "--", python, "-I", "-", "_server", *args],
+                ["runuser", "-u", cfg.SERVICE_USER, "--", python, "-I", "-", "_server", *args],
                 stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/", env=env,
                 text=True, errors="replace")
         self.server_out = proc.stdout
@@ -1837,46 +2405,50 @@ class Ctl:
             return False
         return True
 
-    # -- HTTP with curl ------------------------------------------------------
+
+class Http:
+    """HTTP requests with curl, and the likely cause when one fails."""
 
     def write_private(self, name, text):
         """A file in the temporary directory, readable by its owner only."""
         path = f"{self.tmp}/{name}"
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w") as stream:
+        with open_private(path) as stream:
             stream.write(text)
         return path
 
     def write_curl_configs(self):
-        """One curl config per side keeps credentials out of the process list
-        and the logs."""
-        c = self.cfg
-        anonymous = f"cacert = {curl_quote(c.TLS_CERT)}\n" if c.LOCAL_URL.startswith("https://") else ""
-        local = anonymous + f"user = {curl_quote(c.LOCAL_USER + ':' + c.LOCAL_PASSWORD)}\n"
-        remote = ""
-        if c.REMOTE_AUTH == "bearer":
-            remote += f"header = {curl_quote('Authorization: Bearer ' + c.REMOTE_TOKEN)}\n"
-        elif c.REMOTE_AUTH == "basic":
-            remote += f"user = {curl_quote(c.REMOTE_USER + ':' + c.REMOTE_PASSWORD)}\n"
-        if c.REMOTE_CA:
-            remote += f"cacert = {curl_quote(c.REMOTE_CA)}\n"
-        if is_yes(c.REMOTE_INSECURE):
-            remote += "insecure\n"
-        self.write_private("local-anon.curlrc", anonymous)
-        self.write_private("local.curlrc", local)
-        self.write_private("remote.curlrc", remote)
+        """One curl config per credentials profile (see Side.profile) keeps
+        credentials out of the process list and the logs."""
+        cfg = self.cfg
+        local, remote = self.sides["local"], self.sides["remote"]
+        anonymous = f"cacert = {curl_quote(cfg.TLS_CERT)}\n" if cfg.LOCAL_URL.startswith("https://") else ""
+        credentials = cfg.remote_credentials()
+        remote_config = "".join(f"header = {curl_quote(f'{name}: {value}')}\n"
+                                for name, value in credentials.get("headers", {}).items())
+        if "username" in credentials:
+            remote_config += f"user = {curl_quote(credentials['username'] + ':' + credentials['password'])}\n"
+        if cfg.REMOTE_CA:
+            remote_config += f"cacert = {curl_quote(cfg.REMOTE_CA)}\n"
+        if is_yes(cfg.REMOTE_INSECURE):
+            remote_config += "insecure\n"
+        configs = {
+            local.profile(anonymous=True): anonymous,
+            local.profile(): anonymous + f"user = {curl_quote(cfg.LOCAL_USER + ':' + cfg.LOCAL_PASSWORD)}\n",
+            remote.profile(): remote_config,
+        }
+        for profile, text in configs.items():
+            self.write_private(f"{profile}.curlrc", text)
 
-    def http(self, side, method, url, body=None, query=()):
-        """One request with curl. SIDE: local, local-anon (no credentials) or
-        remote. BODY: bytes to send. QUERY: NAME=VALUE parameters of a GET.
-        The answer goes to self.last and self.body. Never fails: callers look
-        at self.last.code."""
-        c = self.cfg
+    def http(self, side, method, url, body=None, query=(), anonymous=False):
+        """One request with curl, with the credentials for SIDE (none when
+        ANONYMOUS). BODY: bytes to send. QUERY: NAME=VALUE parameters of a
+        GET. The answer goes to self.last, which it returns, and self.body.
+        Never fails: callers look at the code."""
         tmp = self.tmp
-        args = ["curl", "--silent", "--show-error", "--config", f"{tmp}/{side}.curlrc",
+        args = ["curl", "--silent", "--show-error", "--config", f"{tmp}/{side.profile(anonymous)}.curlrc",
                 "--output", f"{tmp}/body",
                 "--write-out", "%{http_code} %{time_total} %{size_upload} %{size_download}",
-                "--connect-timeout", "20", "--max-time", c.HTTP_TIMEOUT, "--header", f"Accept: {TAXII_MT}"]
+                "--connect-timeout", "20", "--max-time", self.cfg.HTTP_TIMEOUT, "--header", f"Accept: {TAXII_MT}"]
         if method == "GET":
             args.append("--get")
             for item in query:
@@ -1896,45 +2468,43 @@ class Ctl:
             rc, meta, error = proc.returncode, proc.stdout, proc.stderr
         except OSError as exc:
             rc, meta, error = 127, "", f"curl: {exc.strerror}"
-        last = self.last = HttpResult()
-        last.code, last.time, last.up, last.down = (meta.split() + ["", "", "", ""])[:4]
-        last.err = error.splitlines()[0] if error.strip() else ""
+        last = self.last = HttpResult(error=error.splitlines()[0] if error.strip() else "")
+        code, seconds, sent, received = (meta.split() + ["", "", "", ""])[:4]
         if rc != 0:
-            last.code = "000"
-            last.err = f"{last.err or f'curl exit code {rc}'} (curl exit {rc})"
-        last.code = last.code or "000"
+            last.error = f"{last.error or f'curl exit code {rc}'} (curl exit {rc})"
+        elif code.isdigit() and int(code):
+            last.code = int(code)
+        try:
+            last.seconds = float(seconds)
+            last.sent, last.received = int(float(sent)), int(float(received))
+        except ValueError:
+            pass
         with open(f"{tmp}/body", "rb") as stream:
             self.body = stream.read()
         with open(f"{tmp}/headers", "rb") as stream:
             last.headers = stream.read().decode("latin-1")
-        last.ctype = last.header("Content-Type")
+        last.content_type = last.header("Content-Type")
         shown = f" [{' '.join(query)}]" if query else ""
-        self.detail(f"curl: {method} {url}{shown} -> HTTP {last.code} in {last.time or '?'}s "
-                    f"(sent {human_size(last.up)}, received {human_size(last.down)})"
-                    + (f", curl: {last.err}" if last.err else ""))
+        answer = f"HTTP {last.code}" if last.answered else "no answer"
+        self.detail(f"curl: {method} {url}{shown} -> {answer} in {secs(last.seconds)} "
+                    f"(sent {human_size(last.sent)}, received {human_size(last.received)})"
+                    + (f", curl: {last.error}" if last.error else ""))
         if self.debug:
             self.detail("response headers:")
             self.detail_text(last.headers)
             self.detail("response body (first 2000 bytes):")
             self.detail_text(self.body[:2000])
-
-    def side_label(self, side):
-        if side.startswith("local"):
-            return f"local OpenTAXII ({self.cfg.LOCAL_URL})"
-        return f"remote TAXII server ({self.cfg.REMOTE_URL.split('/taxii')[0]})"
+        return last
 
     def http_hint(self, side):
-        """A likely cause for the last HTTP failure, or ""."""
-        c, me = self.cfg, self.me
-        side = side.removesuffix("-anon")
-        code, error = self.last.code, self.last.err
-        if code == "000":
+        """A likely cause for the last HTTP failure on SIDE, or ""."""
+        me = self.invoked_as
+        code, error = self.last.code, self.last.error
+        if not self.last.answered:
             if "resolve host" in error:
                 return "the host name does not resolve from this machine: check the URL and DNS (/etc/resolv.conf)"
             if any(text in error for text in ("onnection refused", "onnect to server", "ailed to connect")):
-                if side == "local":
-                    return f"nothing listens on {c.LOCAL_URL}: see '{me} status' and '{me} logs'"
-                return "the remote port is closed or filtered"
+                return side.unreachable_hint()
             if any(text in error for text in ("wrong version number", "packet length too long",
                                               "record layer failure")):
                 return ("the server answers plain HTTP to an HTTPS request: use http://, or for the local "
@@ -1943,60 +2513,28 @@ class Ctl:
                 return ("the server expects HTTPS: use https://, or for the local server check TLS in "
                         f"{self.config_path} and run '{me} install'")
             if any(text in error for text in ("certificate", "SSL", "subject name", "issuer")):
-                if side == "local":
-                    return (f"TLS check failed: {c.TLS_CERT} must be the server certificate and cover the "
-                            f"host in {c.LOCAL_URL}")
-                return ("TLS check failed: set REMOTE_CA to the CA certificate of the remote server "
-                        "(REMOTE_INSECURE=yes skips the check, for tests only)")
+                return side.tls_hint()
             if "imed out" in error or "imeout" in error:
                 return ("no answer in time: the server needs too long for this page (ask for smaller pages "
                         "with --limit, or raise HTTP_TIMEOUT), or a firewall or proxy in between")
             if "roxy" in error:
                 return "proxy problem: check the https_proxy and no_proxy environment variables"
             return ""
-        if code == "400":
-            return "the server rejected the request: one invalid STIX object rejects the whole page on OpenTAXII"
-        if code == "401":
-            if side == "local":
-                return (f"wrong LOCAL_USER or LOCAL_PASSWORD: '{me} check local' compares the password with the "
-                        f"server database, '{me} setup' stores the config password")
-            if c.REMOTE_AUTH == "bearer":
-                return "the remote server refused REMOTE_TOKEN (OpenCTI: profile > API access shows the token)"
-            if c.REMOTE_AUTH == "basic":
-                return ("the remote server refused REMOTE_USER/REMOTE_PASSWORD (OpenCTI only accepts basic "
-                        "auth when enabled, and prefers REMOTE_AUTH=bearer)")
-            return "the remote server wants credentials: set REMOTE_AUTH"
-        if code == "403":
-            return "authenticated, but this account may not use this collection or API root"
-        if code == "404":
+        if code == 401:
+            return side.unauthorized_hint()
+        if code == 404:
             return f"not found: check the API root URL and the collection ID for the {side} side"
-        if code == "406":
-            return (f"the server refused 'Accept: {TAXII_MT}': not a TAXII 2.1 endpoint, or a proxy "
-                    "changes the headers")
-        if code == "413":
-            return ("request too big: lower PUSH_BATCH or PAGE_LIMIT (--limit), or raise MAX_CONTENT_LENGTH "
-                    "and the proxy body size limit")
-        if code == "415":
-            return f"the server refused 'Content-Type: {TAXII_MT}'"
-        if code == "422":
-            return "the server could not process the objects: see the message above"
-        if code in ("502", "503", "504"):
-            if side == "local":
-                return (f"a proxy in front of the local server gave up waiting (HTTP {code}): '{me} logs' shows "
-                        "whether gunicorn hit TIMEOUT; smaller pages (--limit, --batch for push) help")
-            return (f"a proxy in front of the remote TAXII server gave up waiting for it (HTTP {code}): ask for "
-                    "smaller pages with --limit (--batch for push), or retry later")
-        if len(code) == 3 and code.startswith("5"):
-            if side == "local":
-                return f"server error: '{me} logs' shows the Python traceback"
-            return "remote server error: retry later, or ask for smaller pages with --limit"
-        return ""
+        if code in (502, 503, 504):
+            return side.gateway_hint(code)
+        if 500 <= code < 600:
+            return side.server_error_hint()
+        return HTTP_HINTS.get(code, "")
 
     def http_problem(self, side, what):
         """One line describing the last failed request."""
-        if self.last.code == "000":
-            return f"{what}: no answer from the {self.side_label(side)}: {self.last.err}"
-        return f"{what}: {self.side_label(side)} answered HTTP {self.last.code}: {error_message(self.body)}"
+        if not self.last.answered:
+            return f"{what}: no answer from the {side.label}: {self.last.error}"
+        return f"{what}: {side.label} answered HTTP {self.last.code}: {error_message(self.body)}"
 
     def http_fail(self, side, what):
         """Print the last failed request and a hint."""
@@ -2005,26 +2543,25 @@ class Ctl:
         if text:
             self.hint(text)
 
-    # -- TAXII client (misp-cabby), with curl to explain its failures --------
+
+class TaxiiRequests:
+    """TAXII requests through the TAXII client (misp-cabby, in the "_client"
+    helper) or curl; the API root and collection of each side."""
 
     def write_client_config(self):
         """Configuration of the "_client" helper."""
-        c = self.cfg
-        local_ca = c.TLS_CERT if c.LOCAL_URL.startswith("https://") else None
-        remote = {"discovery": c.REMOTE_URL, "ca": c.REMOTE_CA or None, "insecure": is_yes(c.REMOTE_INSECURE)}
-        if c.REMOTE_AUTH == "bearer":
-            remote["headers"] = {"Authorization": "Bearer " + c.REMOTE_TOKEN}
-        elif c.REMOTE_AUTH == "basic":
-            remote["username"] = c.REMOTE_USER
-            remote["password"] = c.REMOTE_PASSWORD
+        cfg = self.cfg
+        local, remote = self.sides["local"], self.sides["remote"]
+        local_ca = cfg.TLS_CERT if cfg.LOCAL_URL.startswith("https://") else None
         config = {
-            "timeout": int(c.HTTP_TIMEOUT),
+            "timeout": int(cfg.HTTP_TIMEOUT),
             "error_file": f"{self.tmp}/client-error.json",
             "sides": {
-                "local": {"discovery": c.LOCAL_URL + "/taxii2/", "username": c.LOCAL_USER,
-                          "password": c.LOCAL_PASSWORD, "ca": local_ca},
-                "local-anon": {"discovery": c.LOCAL_URL + "/taxii2/", "ca": local_ca},
-                "remote": remote,
+                local.profile(): {"discovery": local.discovery_url, "username": cfg.LOCAL_USER,
+                                  "password": cfg.LOCAL_PASSWORD, "ca": local_ca},
+                local.profile(anonymous=True): {"discovery": local.discovery_url, "ca": local_ca},
+                remote.profile(): {"discovery": cfg.REMOTE_URL, "ca": cfg.REMOTE_CA or None,
+                                   "insecure": is_yes(cfg.REMOTE_INSECURE), **cfg.remote_credentials()},
             },
         }
         self.write_private("client.json", json.dumps(config))
@@ -2050,19 +2587,22 @@ class Ctl:
             self.detail(f"TAXII client: misp-cabby {self.client_ok} in {self.cfg.CLIENT_VENV}")
             return
         self.die(f"the TAXII client (misp-cabby) is not installed in {self.cfg.CLIENT_VENV}",
-                 f"install it with: {self.me} install-client (install does it too)",
+                 f"install it with: {self.invoked_as} install-client (install does it too)",
                  f"or use curl: add --curl to the command, or set TAXII_CLIENT=curl in {self.config_path}")
+
+    def need_side(self, side):
+        problem = side.config_problem()
+        if problem:
+            self.die(problem)
 
     def use_client(self, side, quiet=False):
         """The TAXII client handles requests to SIDE."""
-        side = side.removesuffix("-anon")
         if self.client_mode != "cabby":
             return False
-        url = self.cfg.LOCAL_URL if side == "local" else self.cfg.REMOTE_URL
-        if not url.startswith("https://"):
-            if not quiet and side not in self.client_http_warned:
-                self.warn(f"misp-cabby only speaks HTTPS: curl handles the {side} side ({url})")
-                self.client_http_warned.add(side)
+        if not side.url.startswith("https://"):
+            if not quiet and side.name not in self.client_http_warned:
+                self.warn(f"misp-cabby only speaks HTTPS: curl handles the {side} side ({side.url})")
+                self.client_http_warned.add(side.name)
             return False
         self.need_client()
         return True
@@ -2072,54 +2612,44 @@ class Ctl:
             return f"TAXII client misp-cabby {self.client_ok}"
         return "curl"
 
-    def resource_url(self, side, kind, collection_id=""):
-        root = self.root_url.get(side.removesuffix("-anon"), "")
-        if kind == "discovery":
-            return f"{self.cfg.LOCAL_URL}/taxii2/"
-        if kind == "apiroot":
-            return root
-        if kind == "collections":
-            return f"{root}collections/"
-        if kind == "collection":
-            return f"{root}collections/{collection_id}/"
-        return f"{root}collections/{collection_id}/objects/"
-
-    def fetch(self, side, kind, collection_id=""):
-        """One TAXII resource into self.body. KIND: discovery, apiroot,
-        collections, collection, objects1 (first object). Returns False on
-        failure; fetch_fail then explains it."""
+    def fetch(self, side, kind, collection_id="", anonymous=False):
+        """One TAXII resource of SIDE into self.body. KIND: discovery (local
+        side), or one of RESOURCE_PATHS. Returns False on failure; fetch_fail
+        then explains it."""
         if self.use_client(side):
             self.fetch_via = "client"
             self.remove_client_error()
-            root = self.root_url.get(side.removesuffix("-anon"), "")
-            proc = subprocess.run(self.client_cmd("get", side, kind, root, collection_id),
+            proc = subprocess.run(self.client_cmd("get", side.profile(anonymous), kind, side.root_url, collection_id),
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.body = proc.stdout
             self.client_err = proc.stderr.decode("utf-8", "replace")
             self.detail_text(self.client_err)
             return proc.returncode == 0
         self.fetch_via = "curl"
-        self.http(side, "GET", self.resource_url(side, kind, collection_id),
-                  query=["limit=1"] if kind == "objects1" else ())
-        return self.last.code == "200"
+        if kind == "discovery":
+            url = side.discovery_url
+        else:
+            url = resource_url(side.root_url, kind, collection_id)
+        self.http(side, "GET", url, query=["limit=1"] if kind == "objects1" else (), anonymous=anonymous)
+        return self.last.code == 200
 
     def fetch_fail(self, side, what, as_fail=False):
         """Explain the last failed fetch. With as_fail, the first line counts
         as a failed check."""
         if self.fetch_via == "client":
-            self.client_failure(side, what, as_fail)
+            self.client_failure(what, as_fail)
         elif as_fail:
             self.fail(self.http_problem(side, what), self.http_hint(side))
         else:
             self.http_fail(side, what)
 
-    def parsed(self, parser, *args):
+    def parsed(self, parser, *args, as_fail=False):
         """PARSER(self.body, *ARGS), or None after saying why the answer
-        cannot be read."""
+        cannot be read (as a failed check with AS_FAIL)."""
         try:
             return parser(self.body, *args)
         except (TaxiiError, ValueError, TypeError, AttributeError) as error:
-            self.err(str(error))
+            (self.fail if as_fail else self.err)(str(error))
             return None
 
     def remove_client_error(self):
@@ -2131,8 +2661,9 @@ class Ctl:
     def client_hint(self, message):
         """A likely cause for a TAXII client error, or ""."""
         if "Expected a TAXII 2.1 JSON response" in message:
-            return (f"the answer is not '{TAXII_MT}' (the server sent Content-Type: {self.last.ctype or 'none'}): "
-                    "not a TAXII 2.1 endpoint, or a login page or proxy in between")
+            return (f"the answer is not '{TAXII_MT}' (the server sent Content-Type: "
+                    f"{self.last.content_type or 'none'}): not a TAXII 2.1 endpoint, or a login page or proxy in "
+                    "between")
         if "Expected HTTP 202" in message or "Expected HTTP 200" in message:
             return "the server answered with another success code than TAXII 2.1 requires; --curl accepts any 2xx"
         if "absolute HTTPS endpoint" in message:
@@ -2145,7 +2676,7 @@ class Ctl:
             return "--added-after needs a timestamp such as 2026-01-31T00:00:00Z"
         return ""
 
-    def client_failure(self, side, what, as_fail=False):
+    def client_failure(self, what, as_fail=False):
         """What the TAXII client reported, then the same request through curl
         for the transport details, then hints."""
         report = self.fail if as_fail else self.err
@@ -2163,25 +2694,23 @@ class Ctl:
             value = record.get(key)
             return clean(value) if value not in (None, "") else "-"
 
-        side = field("side")
+        profile = str(record.get("side") or "")
+        side = self.sides.get(profile.removesuffix("-anon"))
+        anonymous = profile.endswith("-anon")
         what = what or field("op")
-        status, method = field("status"), field("method")
+        status, method = record.get("status"), field("method")
         report(f"{what}: TAXII client: {field('exception')}: {field('message')}")
-        if status != "-":
-            self.info(f"  the server answered HTTP {status} (Content-Type: {field('content_type')}): "
-                      f"{field('server_message')}")
         url = field("url")
-        if status != "-":
+        if status is not None:
             # The server answered: its status says what went wrong, and curl
             # would only wait for the same answer again. The hints read it.
-            self.last = HttpResult()
-            self.last.code = status
-            self.last.ctype = field("content_type").removeprefix("-")
+            self.info(f"  the server answered HTTP {status} (Content-Type: {field('content_type')}): "
+                      f"{field('server_message')}")
+            self.last = HttpResult(code=int(status), content_type=field("content_type").removeprefix("-"))
             url = "-"
         elif field("exception") == "ReadTimeout":
             # No answer in time: curl would wait just as long for nothing.
-            self.last = HttpResult()
-            self.last.err = f"read timed out after {self.cfg.HTTP_TIMEOUT}s"
+            self.last = HttpResult(error=f"read timed out after {self.cfg.HTTP_TIMEOUT}s")
             self.info(f"  no answer within {self.cfg.HTTP_TIMEOUT}s (HTTP_TIMEOUT): "
                       "not repeating the request with curl")
             url = "-"
@@ -2190,67 +2719,48 @@ class Ctl:
             # connection, TLS, credential and permission problems.
             url = field("collection_url")
             self.info(f"  curl: checking with a GET of the collection instead of repeating the {method}")
-        if url != "-":
-            self.http(side, "GET", url)
-            if self.last.code == "000":
-                self.info(f"  curl: no answer: {self.last.err}")
+        if url != "-" and side is not None:
+            last = self.http(side, "GET", url, anonymous=anonymous)
+            if not last.answered:
+                self.info(f"  curl: no answer: {last.error}")
             else:
-                self.info(f"  curl: HTTP {self.last.code} in {secs(self.last.time)}, Content-Type: "
-                          f"{self.last.ctype or 'none'}: {error_message(self.body)}")
+                self.info(f"  curl: HTTP {last.code} in {secs(last.seconds)}, Content-Type: "
+                          f"{last.content_type or 'none'}: {error_message(self.body)}")
         first = self.client_hint(field("message"))
-        second = self.http_hint(side)
+        second = self.http_hint(side) if side is not None else ""
         if first:
             self.hint(first)
         if second and second != first:
             self.hint(second)
 
-    def client_transfer(self, prefix, args, out_fd=None):
-        """Run "_client transfer ARGS", turn its events into log lines, stop
-        with the curl diagnosis on failure. PREFIX: the command that resumes."""
+    def client_transfer(self, job, report):
+        """Run JOB with the "_client" helper, replay its events onto REPORT,
+        stop with the curl diagnosis when it fails."""
         self.remove_client_error()
+        job_path = self.write_private("job.json", job.to_json())
         ended = failed = False
         error_path = f"{self.tmp}/client.err"
         with open(error_path, "wb") as errors:
-            proc = subprocess.Popen(self.client_cmd("transfer", *args), stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(self.client_cmd("transfer", job_path), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=errors, text=True, errors="replace",
-                                    pass_fds=() if out_fd is None else (out_fd,))
+                                    pass_fds=(job.out_fd,) if job.out_fd >= 0 else ())
             try:
                 for line in proc.stdout:
                     try:
-                        event = json.loads(line)
-                    except ValueError:
+                        name, *fields = json.loads(line)
+                    except (ValueError, TypeError):
                         self.detail(f"client: {line.strip()}")
                         continue
-                    kind, fields = event[0], event[1:] + [""] * 7
-                    first, second = fields[0], fields[1]
-                    if kind == "INFO":
-                        self.info(first)
-                    elif kind == "OK":
-                        self.ok(first)
-                    elif kind == "WARN":
-                        self.warn(first)
-                    elif kind == "DETAIL":
-                        self.detail(first)
-                    elif kind == "RESUME":
-                        self.resume_hint = f"{prefix} {first}" if first else ""
-                    elif kind == "CONTINUE":
-                        self.info(f"continue with: {prefix} {first}")
-                    elif kind == "TOTALS":
-                        t = self.totals
-                        (t.pages, t.read, t.ok, t.failed, t.pending, t.skipped,
-                         t.present) = (int(value or 0) for value in fields[:7])
-                    elif kind == "WATERMARK":
-                        self.pull_complete = True
-                        self.wm_stamps = [] if first == "-" else [first]
-                        self.wm_date = "" if second == "-" else second
-                    elif kind == "REJECTS":
-                        self.rejects = first
-                    elif kind == "ERROR":
+                    if name == "error":
                         failed = True
-                    elif kind == "END":
+                    elif name == "end":
                         ended = True
+                    elif name == "totals":
+                        report.totals(TransferStats(**fields[0]))
+                    elif name in REPORT_EVENTS:
+                        getattr(report, name)(*fields)
                     else:
-                        self.detail(f"client: {kind} {first}")
+                        self.detail(f"client: {line.strip()}")
             except BaseException:
                 proc.kill()
                 raise
@@ -2260,52 +2770,41 @@ class Ctl:
             self.client_err = stream.read().decode("utf-8", "replace")
         self.detail_text(self.client_err)
         if failed:
-            self.client_failure("", "")
+            self.client_failure("")
             raise SystemExit(1)
         if not ended:
             self.err("the TAXII client stopped unexpectedly; end of its output:")
             self.print_indented(last_lines(self.client_err, 20))
             raise SystemExit(1)
 
-    # -- API roots and collections -------------------------------------------
-
     def resolve_root(self, side):
-        """Set self.root_url[SIDE]. Returns False after printing why not."""
-        c = self.cfg
-        if self.root_url.get(side):
+        """Set side.root_url. Returns False after printing why not."""
+        if side.root_url or not side.discovers_root:
             return True
-        if side == "remote":
-            self.root_url["remote"] = c.REMOTE_URL
-            return True
-        if c.LOCAL_ROOT_ID:
-            self.root_url["local"] = f"{c.LOCAL_URL}/taxii2/{c.LOCAL_ROOT_ID}/"
-            return True
-        if not self.fetch("local-anon", "discovery"):
-            self.fetch_fail("local-anon", "discovery")
+        cfg = self.cfg
+        if not self.fetch(side, "discovery", anonymous=True):
+            self.fetch_fail(side, "discovery")
             return False
         discovery = self.parsed(parse_discovery)
         if discovery is None:
             self.err("cannot read the discovery answer")
             return False
         if discovery[0] == "-":
-            self.err("the local server has no default API root")
-            self.hint(f"set LOCAL_ROOT_ID in {self.config_path}, or run: {self.me} setup")
+            self.err(f"the {side} server has no default API root")
+            self.hint(f"set {side.settings}_ROOT_ID in {self.config_path}, or run: {self.invoked_as} setup")
             return False
-        self.root_url["local"] = c.LOCAL_URL + discovery[0]
-        self.detail(f"local API root (discovery default): {self.root_url['local']}")
+        side.root_url = cfg.LOCAL_URL + discovery[0]
+        self.detail(f"{side} API root (discovery default): {side.root_url}")
         return True
 
     def resolve_collection(self, side):
-        """Set self.collection_id[SIDE] and self.collection_url[SIDE]."""
-        c = self.cfg
-        if self.collection_url.get(side):
+        """Set side.collection_id."""
+        if side.collection_id:
             return True
         if not self.resolve_root(side):
             return False
-        if side == "local":
-            collection_id, title, var = c.LOCAL_COLLECTION_ID, c.LOCAL_COLLECTION_TITLE, "LOCAL"
-        else:
-            collection_id, title, var = c.REMOTE_COLLECTION_ID, c.REMOTE_COLLECTION_TITLE, "REMOTE"
+        collection_id, title = side.configured_collection
+        var = side.settings
         if not collection_id:
             if not title:
                 self.err(f"no {side} collection configured")
@@ -2319,7 +2818,7 @@ class Ctl:
                 return False
             if not ids:
                 self.err(f"no {side} collection titled '{title}'")
-                self.hint(f"'{self.me} collections {side}' lists them; set {var}_COLLECTION_ID or "
+                self.hint(f"'{self.invoked_as} collections {side}' lists them; set {var}_COLLECTION_ID or "
                           f"{var}_COLLECTION_TITLE")
                 return False
             if len(ids) > 1:
@@ -2329,84 +2828,147 @@ class Ctl:
             collection_id = ids[0]
             self.info(f"{side} collection '{title}' has ID {collection_id} "
                       f"(set {var}_COLLECTION_ID={collection_id} to skip this lookup)")
-        self.collection_id[side] = collection_id
-        self.collection_url[side] = f"{self.root_url[side]}collections/{collection_id}/"
+        side.collection_id = collection_id
         return True
+
+    def read_collection(self, side, as_fail=False):
+        """The CollectionInfo of the SIDE collection; None after saying why
+        it cannot be read (as a failed check with AS_FAIL)."""
+        if not self.fetch(side, "collection", side.collection_id):
+            self.fetch_fail(side, f"{side} collection {side.collection_id}", as_fail)
+            return None
+        return self.parsed(parse_collection, as_fail=as_fail)
+
+    def collection_problems(self, side, collection, modes):
+        """(message, hint) for each of MODES (read, write) the account may
+        not use on COLLECTION, a CollectionInfo of SIDE."""
+        problems = []
+        if "read" in modes and not collection.can_read:
+            problems.append((f"the {side} account may not read collection {collection.id}", ""))
+        if "write" in modes and not collection.can_write:
+            problems.append((f"the {side} account may not write to collection {collection.id}", side.write_hint()))
+        return problems
 
     def collection_access(self, side, mode):
         """The account may read (MODE read) or write (MODE write) the SIDE
         collection."""
-        collection_id = self.collection_id[side]
-        if not self.fetch(side, "collection", collection_id):
-            self.fetch_fail(side, f"{side} collection {collection_id}")
+        collection = self.read_collection(side)
+        if collection is None:
             return False
-        line = self.parsed(parse_collection)
-        if line is None:
-            return False
-        found_id, can_read, can_write, title = line
+        found_id, can_read, can_write, title = collection.row()
         self.info(f"{side} collection '{title}' ({found_id}): read {can_read}, write {can_write}")
-        if mode == "read" and can_read != "yes":
-            self.err(f"the {side} account may not read collection {found_id}")
-            return False
-        if mode == "write" and can_write != "yes":
-            self.err(f"the {side} account may not write to collection {found_id}")
-            if side == "local":
-                self.hint(f"LOCAL_USER must be an admin: run '{self.me} setup'")
-            return False
-        return True
+        problems = self.collection_problems(side, collection, (mode,))
+        for message, hint in problems:
+            self.err(message)
+            if hint:
+                self.hint(hint)
+        return not problems
 
-    # -- Checks --------------------------------------------------------------
+    def print_collections(self):
+        listing = self.parsed(parse_collections)
+        if listing is None:
+            raise SystemExit(1)
+        print(f"{'ID':<36} {'READ':<4} {'WRITE':<5} TITLE")
+        for collection in listing:
+            collection_id, can_read, can_write, title = collection.row()
+            print(f"{collection_id:<36} {can_read:<4} {can_write:<5} {title}")
+        sys.stdout.flush()
+
+    def cmd_collections(self, args):
+        cfg = self.cfg
+        what = args.what
+        if what in ("local", "all"):
+            self.step("local collections")
+            local = self.sides["local"]
+            if os.geteuid() == 0 and os.access(f"{cfg.VENV}/bin/python", os.X_OK):
+                root_id = self.local_root_id()
+                if root_id is None:
+                    raise SystemExit(1)
+                if not root_id:
+                    self.die("no API root", f"run: {self.invoked_as} setup")
+                if not self.server_py("collections", root_id):
+                    raise SystemExit(1)
+                self.info(f"API root {cfg.LOCAL_URL}/taxii2/{root_id}/")
+                print(f"{'ID':<36} {'OBJECTS':>8} {'PUBLIC':<6} {'PUBLIC-WRITE':<12} TITLE")
+                for line in self.server_out.splitlines():
+                    if line.strip():
+                        collection_id, count, public, public_write, title = read_fields(line, 5)
+                        print(f"{collection_id:<36} {count:>8} {public:<6} {public_write:<12} {title}")
+                sys.stdout.flush()
+            else:
+                self.need_side(local)
+                if not self.resolve_root(local):
+                    raise SystemExit(1)
+                if not self.fetch(local, "collections"):
+                    self.fetch_fail(local, "list local collections")
+                    raise SystemExit(1)
+                self.info(f"API root {local.root_url}")
+                self.print_collections()
+        if what == "remote" or (what == "all" and cfg.REMOTE_URL):
+            self.step("remote collections")
+            remote = self.sides["remote"]
+            self.need_side(remote)
+            if not self.fetch(remote, "collections"):
+                self.fetch_fail(remote, "list remote collections")
+                raise SystemExit(1)
+            self.info(f"API root {remote.root_url}")
+            self.print_collections()
+
+
+class Checks:
+    """check: the service, TLS, credentials and collection access."""
 
     def check_local(self):
-        c, me = self.cfg, self.me
+        cfg, me = self.cfg, self.invoked_as
+        local = self.sides["local"]
         self.step("check local")
-        problem = self.side_config_problem("local")
+        problem = local.config_problem()
         if problem:
             self.fail(f"config: {problem}")
 
-        if not os.path.isfile(c.UNIT_FILE):
-            self.fail(f"service {c.SERVICE_NAME} is not installed ({c.UNIT_FILE} missing)", f"run: {me} install")
+        if not os.path.isfile(cfg.UNIT_FILE):
+            self.fail(f"service {cfg.SERVICE_NAME} is not installed ({cfg.UNIT_FILE} missing)", f"run: {me} install")
             return
-        state = output_of("systemctl", "is-active", c.SERVICE_NAME)
+        state = output_of("systemctl", "is-active", cfg.SERVICE_NAME)
         if state == "active":
-            since = output_of("systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", c.SERVICE_NAME)
-            self.passed(f"service {c.SERVICE_NAME}: active since {since}")
+            since = output_of("systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", cfg.SERVICE_NAME)
+            self.passed(f"service {cfg.SERVICE_NAME}: active since {since}")
         else:
-            self.fail(f"service {c.SERVICE_NAME}: {state or 'unknown'}",
+            self.fail(f"service {cfg.SERVICE_NAME}: {state or 'unknown'}",
                       f"start it with '{me} start'; why it stopped: '{me} logs'")
             return
 
-        listeners = output_of("ss", "-Hltn", f"sport = :{c.LISTEN_PORT}")
+        listeners = output_of("ss", "-Hltn", f"sport = :{cfg.LISTEN_PORT}")
         if listeners:
             addresses = [line.split()[3] for line in listeners.splitlines() if len(line.split()) > 3]
-            self.passed(f"listening on port {c.LISTEN_PORT}: {' '.join(addresses)}")
+            self.passed(f"listening on port {cfg.LISTEN_PORT}: {' '.join(addresses)}")
         else:
-            self.fail(f"nothing listens on port {c.LISTEN_PORT}", f"'{me} logs' shows why gunicorn did not bind")
+            self.fail(f"nothing listens on port {cfg.LISTEN_PORT}", f"'{me} logs' shows why gunicorn did not bind")
 
-        self.http("local-anon", "GET", f"{c.LOCAL_URL}/management/health")
-        if self.last.code == "200":
-            self.passed(f"health {c.LOCAL_URL}/management/health: HTTP 200 in {secs(self.last.time)}")
+        self.http(local, "GET", f"{cfg.LOCAL_URL}/management/health", anonymous=True)
+        if self.last.code == 200:
+            self.passed(f"health {cfg.LOCAL_URL}/management/health: HTTP 200 in {secs(self.last.seconds)}")
         else:
-            self.fail(self.http_problem("local-anon", "health"), self.http_hint("local-anon"))
+            self.fail(self.http_problem(local, "health"), self.http_hint(local))
             return
 
-        self.info(f"TAXII requests through: {self.transport('local')}")
-        discovery = self.parsed(parse_discovery) if self.fetch("local-anon", "discovery") else None
+        self.info(f"TAXII requests through: {self.transport(local)}")
+        discovery = self.parsed(parse_discovery) if self.fetch(local, "discovery", anonymous=True) else None
         if discovery is not None:
             default, roots = discovery
             self.passed(f"discovery: API roots {' '.join(roots) or 'none'}, "
                         f"default {'none' if default == '-' else default}")
-            if c.LOCAL_ROOT_ID and not any(f"/taxii2/{c.LOCAL_ROOT_ID}/" in root for root in roots):
-                self.fail(f"LOCAL_ROOT_ID {c.LOCAL_ROOT_ID} is not an API root of the server",
+            if cfg.LOCAL_ROOT_ID and not any(f"/taxii2/{cfg.LOCAL_ROOT_ID}/" in root for root in roots):
+                self.fail(f"LOCAL_ROOT_ID {cfg.LOCAL_ROOT_ID} is not an API root of the server",
                           f"run '{me} setup' to create it")
-            if not c.LOCAL_ROOT_ID and default == "-":
+            if not cfg.LOCAL_ROOT_ID and default == "-":
                 self.fail("no default API root and no LOCAL_ROOT_ID", f"run '{me} setup'")
-        elif not is_yes(c.PUBLIC_DISCOVERY):
+        elif not is_yes(cfg.PUBLIC_DISCOVERY):
             self.info("discovery needs credentials (PUBLIC_DISCOVERY=no)")
         else:
-            self.fetch_fail("local-anon", "discovery", as_fail=True)
+            self.fetch_fail(local, "discovery", as_fail=True)
 
-        if os.geteuid() == 0 and self.server_py("auth-check", c.LOCAL_USER):
+        if os.geteuid() == 0 and self.server_py("auth-check", cfg.LOCAL_USER):
             accounts = password = ""
             for line in self.server_out.splitlines():
                 if line.startswith("accounts "):
@@ -2414,13 +2976,14 @@ class Ctl:
                 elif line.startswith("password "):
                     password = line[len("password "):]
             if password == "ok":
-                self.passed(f"account {c.LOCAL_USER} exists, LOCAL_PASSWORD matches the server database")
+                self.passed(f"account {cfg.LOCAL_USER} exists, LOCAL_PASSWORD matches the server database")
             elif password == "wrong":
-                self.fail(f"account {c.LOCAL_USER} exists, but LOCAL_PASSWORD does not match the server database "
-                          f"({describe_secret(c.LOCAL_PASSWORD)})",
+                self.fail(f"account {cfg.LOCAL_USER} exists, but LOCAL_PASSWORD does not match the server database "
+                          f"({describe_secret(cfg.LOCAL_PASSWORD)})",
                           f"'{me} setup' stores LOCAL_PASSWORD on the server")
             else:
-                self.fail(f"no account {c.LOCAL_USER} on the server (accounts: {accounts})", f"'{me} setup' creates it")
+                self.fail(f"no account {cfg.LOCAL_USER} on the server (accounts: {accounts})",
+                          f"'{me} setup' creates it")
         elif os.geteuid() != 0:
             self.info("account check against the server database skipped (needs root)")
         else:
@@ -2429,32 +2992,33 @@ class Ctl:
             self.warn("found /tmp/auth.db or /tmp/data.db: OpenTAXII's built-in defaults, written when an "
                       "opentaxii-* command ran without OPENTAXII_CONFIG. The service does not use them.")
 
-        if not self.resolve_root("local"):
+        if not self.resolve_root(local):
             self.fail("cannot find the local API root")
             return
-        listing = self.parsed(parse_collections) if self.fetch("local", "collections") else None
+        listing = self.parsed(parse_collections) if self.fetch(local, "collections") else None
         if listing is not None:
-            self.passed(f"authenticated as {c.LOCAL_USER}: {len(listing)} collections in {self.root_url['local']}")
+            self.passed(f"authenticated as {cfg.LOCAL_USER}: {len(listing)} collections in {local.root_url}")
         else:
-            self.fetch_fail("local", f"authenticated request as {c.LOCAL_USER}", as_fail=True)
+            self.fetch_fail(local, f"authenticated request as {cfg.LOCAL_USER}", as_fail=True)
             return
 
-        if not c.LOCAL_COLLECTION_ID and not c.LOCAL_COLLECTION_TITLE:
+        if not any(local.configured_collection):
             self.info("no LOCAL_COLLECTION_ID or LOCAL_COLLECTION_TITLE configured: collection checks skipped")
             return
-        if not self.resolve_collection("local"):
+        if not self.resolve_collection(local):
             self.fail("local collection not found", f"'{me} setup' creates the configured collection")
             return
-        self.check_collection("local")
+        self.check_collection(local)
 
     def check_remote(self):
-        c = self.cfg
+        cfg = self.cfg
+        remote = self.sides["remote"]
         self.step("check remote")
-        problem = self.side_config_problem("remote")
+        problem = remote.config_problem()
         if problem:
             self.fail(f"config: {problem}")
             return
-        host = urllib.parse.urlsplit(c.REMOTE_URL).hostname or ""
+        host = urllib.parse.urlsplit(cfg.REMOTE_URL).hostname or ""
         if re.fullmatch(r"[0-9.]+", host) or ":" in host:
             self.info(f"DNS: {host} is an IP address")
         else:
@@ -2472,46 +3036,41 @@ class Ctl:
             if os.environ.get(var):
                 self.info(f"{var} is set: {self.redact(os.environ[var])}")
 
-        self.info(f"TAXII requests through: {self.transport('remote')}")
-        self.resolve_root("remote")
-        apiroot = self.parsed(parse_apiroot) if self.fetch("remote", "apiroot") else None
+        self.info(f"TAXII requests through: {self.transport(remote)}")
+        apiroot = self.parsed(parse_apiroot) if self.fetch(remote, "apiroot") else None
         if apiroot is not None:
-            self.passed(f"API root {c.REMOTE_URL}: '{apiroot[1]}', max_content_length {apiroot[0]}")
+            self.passed(f"API root {cfg.REMOTE_URL}: '{apiroot[1]}', max_content_length {apiroot[0]}")
         else:
-            self.fetch_fail("remote", f"API root {c.REMOTE_URL}", as_fail=True)
-            if self.last.code in ("000", "401", "403"):
+            self.fetch_fail(remote, f"API root {cfg.REMOTE_URL}", as_fail=True)
+            if self.last.code in (None, 401, 403):
                 return
 
-        listing = self.parsed(parse_collections) if self.fetch("remote", "collections") else None
+        listing = self.parsed(parse_collections) if self.fetch(remote, "collections") else None
         if listing is not None:
             self.passed(f"collections: {len(listing)} visible to this account")
-            self.detail_text("\n".join(" ".join(row) for row in listing))
+            self.detail_text("\n".join(" ".join(collection.row()) for collection in listing))
         else:
-            self.fetch_fail("remote", "list collections", as_fail=True)
+            self.fetch_fail(remote, "list collections", as_fail=True)
             return
 
-        if not self.resolve_collection("remote"):
+        if not self.resolve_collection(remote):
             self.fail("remote collection not found")
             return
-        self.check_collection("remote")
+        self.check_collection(remote)
 
     def check_collection(self, side):
         """Collection information and a one-object read."""
-        collection_id = self.collection_id[side]
-        line = self.parsed(parse_collection) if self.fetch(side, "collection", collection_id) else None
-        if line is not None:
-            found_id, can_read, can_write, title = line
-            if can_read == "yes":
-                self.passed(f"{side} collection '{title}' ({found_id}): read {can_read}, write {can_write}")
-            else:
-                self.fail(f"{side} collection '{title}' ({found_id}): this account may not read it")
-            if side == "local" and can_write != "yes":
-                self.fail(f"{side} collection: this account may not write to it",
-                          f"LOCAL_USER must be an admin: run '{self.me} setup'")
-        else:
-            self.fetch_fail(side, f"{side} collection {collection_id}", as_fail=True)
+        collection = self.read_collection(side, as_fail=True)
+        if collection is None:
             return
-        page = self.parsed(parse_page) if self.fetch(side, "objects1", collection_id) else None
+        found_id, can_read, can_write, title = collection.row()
+        modes = ("read", "write") if side.must_write else ("read",)
+        problems = self.collection_problems(side, collection, modes)
+        for message, hint in problems:
+            self.fail(f"{side} collection '{title}': {message}", hint)
+        if not problems:
+            self.passed(f"{side} collection '{title}' ({found_id}): read {can_read}, write {can_write}")
+        page = self.parsed(parse_page) if self.fetch(side, "objects1", side.collection_id) else None
         if page is not None:
             objects, more, _ = page
             if not objects:
@@ -2539,23 +3098,9 @@ class Ctl:
             self.die(f"{self.check_failed} check(s) failed")
         self.ok("all checks passed")
 
-    # -- Installation --------------------------------------------------------
 
-    def must_output(self, *cmd):
-        """Standard output of CMD; stop when it fails."""
-        try:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, text=True, errors="replace")
-        except OSError as error:
-            self.die(f"cannot run {cmd[0]}: {error.strerror}")
-        if proc.returncode != 0:
-            self.err(f"{shlex.join(cmd)} exited with code {proc.returncode}; end of its output:")
-            self.print_indented(last_lines(proc.stderr, 15))
-            raise SystemExit(1)
-        return proc.stdout.rstrip("\n")
-
-    def python_version(self, python):
-        return self.must_output(python, "-c", 'import sys; print("%d.%d.%d" % sys.version_info[:3])')
+class Installation:
+    """install, install-client, setup and collection-add."""
 
     def curl_error(self, *args):
         """None when curl ARGS succeeds, else its error message."""
@@ -2569,7 +3114,7 @@ class Ctl:
         return re.sub(r"\n+", " ", proc.stderr).strip() or f"curl exit code {proc.returncode}"
 
     def preflight(self):
-        c = self.cfg
+        cfg = self.cfg
         self.step("preflight")
         if not os.path.isdir("/run/systemd/system"):
             self.die(f"systemd is not running here (PID 1 is {output_of('ps', '-p', '1', '-o', 'comm=') or 'unknown'})",
@@ -2584,21 +3129,21 @@ class Ctl:
         if not shutil.which("apt-get"):
             self.die("apt-get not found", "install python3-venv, curl, openssl and ca-certificates by hand, then rerun")
 
-        listeners = output_of("ss", "-Hltnp", f"sport = :{c.LISTEN_PORT}")
+        listeners = output_of("ss", "-Hltnp", f"sport = :{cfg.LISTEN_PORT}")
         if listeners:
-            if succeeds("systemctl", "is-active", "--quiet", c.SERVICE_NAME):
-                self.ok(f"port {c.LISTEN_PORT} is used by {c.SERVICE_NAME} (will be restarted)")
+            if succeeds("systemctl", "is-active", "--quiet", cfg.SERVICE_NAME):
+                self.ok(f"port {cfg.LISTEN_PORT} is used by {cfg.SERVICE_NAME} (will be restarted)")
             else:
                 used = []
                 for line in listeners.splitlines():
                     fields = line.split() + ["", "", "", "", "", ""]
                     used.append(f"{fields[3]} {fields[5]}".strip())
-                self.die(f"port {c.LISTEN_PORT} is already used: {' '.join(used)}",
+                self.die(f"port {cfg.LISTEN_PORT} is already used: {' '.join(used)}",
                          f"set LISTEN_PORT to a free port in {self.config_path}")
         else:
-            self.ok(f"port {c.LISTEN_PORT} is free")
+            self.ok(f"port {cfg.LISTEN_PORT} is free")
 
-        parent = os.path.dirname(c.INSTALL_DIR)
+        parent = os.path.dirname(cfg.INSTALL_DIR)
         os.makedirs(parent, exist_ok=True)
         available = shutil.disk_usage(parent).free // 1048576
         if available < 300:
@@ -2606,7 +3151,7 @@ class Ctl:
         else:
             self.ok(f"disk: {available} MB free under {parent}")
 
-        package = c.OPENTAXII_PACKAGE
+        package = cfg.OPENTAXII_PACKAGE
         if "://" in package:
             error = self.curl_error("-sSfL", "--range", "0-0", "-o", "/dev/null", "--max-time", "30", package)
             if error is None:
@@ -2622,7 +3167,7 @@ class Ctl:
         error = self.curl_error("-sSf", "-o", "/dev/null", "--max-time", "30", "https://pypi.org/simple/pip/")
         if error is None:
             self.ok("PyPI reachable (dependencies)")
-        elif os.access(f"{c.VENV}/bin/python", os.X_OK):
+        elif os.access(f"{cfg.VENV}/bin/python", os.X_OK):
             self.warn(f"PyPI not reachable: {error} - fine if nothing new must be installed")
         else:
             self.die(f"PyPI not reachable: {error}",
@@ -2642,65 +3187,64 @@ class Ctl:
         self.ok(f"installed {' '.join(missing)}")
 
     def create_user_and_dirs(self):
-        c = self.cfg
-        user = c.SERVICE_USER
+        cfg = self.cfg
+        user = cfg.SERVICE_USER
         self.step("user and directories")
         if user_exists(user):
             self.ok(f"user {user} exists")
         else:
-            self.run(f"create system user {user}", "useradd", "--system", "--user-group", "--home-dir", c.DATA_DIR,
+            self.run(f"create system user {user}", "useradd", "--system", "--user-group", "--home-dir", cfg.DATA_DIR,
                      "--no-create-home", "--shell", "/usr/sbin/nologin", user)
-        make_dir(c.DATA_DIR, user, user, 0o750)
+        make_dir(cfg.DATA_DIR, user, user, 0o750)
         # Files left by a previous installation may belong to an older uid.
         account = pwd.getpwnam(user)
-        for top, directories, files in os.walk(c.DATA_DIR):
+        for top, directories, files in os.walk(cfg.DATA_DIR):
             for name in directories + files:
                 os.chown(os.path.join(top, name), account.pw_uid, account.pw_gid, follow_symlinks=False)
-        make_dir(c.CONF_DIR, "root", user, 0o750)
-        make_dir(c.INSTALL_DIR, mode=0o755)
-        self.ok(f"{c.INSTALL_DIR}, {c.CONF_DIR} and {c.DATA_DIR} ready")
+        make_dir(cfg.CONF_DIR, "root", user, 0o750)
+        make_dir(cfg.INSTALL_DIR, mode=0o755)
+        self.ok(f"{cfg.INSTALL_DIR}, {cfg.CONF_DIR} and {cfg.DATA_DIR} ready")
 
     def install_venv(self, force):
-        c = self.cfg
-        packages = [c.OPENTAXII_PACKAGE, c.GUNICORN_PACKAGE]
-        python, pip = f"{c.VENV}/bin/python", f"{c.VENV}/bin/pip"
+        cfg = self.cfg
+        packages = [cfg.OPENTAXII_PACKAGE, cfg.GUNICORN_PACKAGE]
+        python, pip = f"{cfg.VENV}/bin/python", f"{cfg.VENV}/bin/pip"
         self.step("python environment")
         system_python = self.python_version("python3")
         venv_python = ""
         if os.access(python, os.X_OK):
             venv_python = output_of(python, "-c", 'import sys; print("%d.%d.%d" % sys.version_info[:3])') or "broken"
             if venv_python.rsplit(".", 1)[0] != system_python.rsplit(".", 1)[0]:
-                self.warn(f"{c.VENV} uses Python {venv_python}, the system has {system_python}: recreating it")
-                self.safe_rm(c.VENV)
+                self.warn(f"{cfg.VENV} uses Python {venv_python}, the system has {system_python}: recreating it")
+                self.safe_rm(cfg.VENV)
         if not os.access(python, os.X_OK):
-            self.run(f"create virtualenv {c.VENV} (Python {system_python})", "python3", "-m", "venv", c.VENV)
+            self.run(f"create virtualenv {cfg.VENV} (Python {system_python})", "python3", "-m", "venv", cfg.VENV)
         else:
-            self.ok(f"virtualenv {c.VENV} exists (Python {venv_python})")
+            self.ok(f"virtualenv {cfg.VENV} exists (Python {venv_python})")
         self.run("upgrade pip", pip, "install", "--disable-pip-version-check", "-q", "-U", "pip")
-        databases = f"{c.AUTH_DB_URL} {c.DATA_DB_URL}"
-        if "mysql+pymysql" in databases:
+        if "mysql+pymysql" in cfg.databases:
             packages.append("PyMySQL")
-        if "postgresql" in databases:
+        if "postgresql" in cfg.databases:
             packages.append("psycopg2-binary")
-        packages += c.EXTRA_PIP_PACKAGES.split()
+        packages += cfg.EXTRA_PIP_PACKAGES.split()
         names = " ".join(package.rsplit("/", 1)[-1] for package in packages)
         self.run(f"pip install {names}", pip, "install", "--disable-pip-version-check", "-q", *packages)
         if force:
-            self.run(f"reinstall {os.path.basename(c.OPENTAXII_PACKAGE)} (--force)", pip, "install",
-                     "--disable-pip-version-check", "-q", "--force-reinstall", "--no-deps", c.OPENTAXII_PACKAGE)
+            self.run(f"reinstall {os.path.basename(cfg.OPENTAXII_PACKAGE)} (--force)", pip, "install",
+                     "--disable-pip-version-check", "-q", "--force-reinstall", "--no-deps", cfg.OPENTAXII_PACKAGE)
         versions = self.must_output(
             python, "-c", 'from importlib.metadata import version as v; print(v("misp-opentaxii"), v("gunicorn"))')
         opentaxii, gunicorn = read_fields(versions, 2)
         self.ok(f"installed misp-opentaxii {opentaxii}, gunicorn {gunicorn}")
-        if opentaxii != c.OPENTAXII_VERSION:
-            self.warn(f"OPENTAXII_VERSION is {c.OPENTAXII_VERSION} but misp-opentaxii {opentaxii} is installed")
+        if opentaxii != cfg.OPENTAXII_VERSION:
+            self.warn(f"OPENTAXII_VERSION is {cfg.OPENTAXII_VERSION} but misp-opentaxii {opentaxii} is installed")
 
     def install_tls(self):
-        c = self.cfg
-        cert, key, user = c.TLS_CERT, c.TLS_KEY, c.SERVICE_USER
+        cfg = self.cfg
+        cert, key, user = cfg.TLS_CERT, cfg.TLS_KEY, cfg.SERVICE_USER
         self.step("TLS")
-        if not is_yes(c.TLS):
-            self.info(f"TLS=no: the server speaks plain HTTP on {c.LOCAL_URL}")
+        if not is_yes(cfg.TLS):
+            self.info(f"TLS=no: the server speaks plain HTTP on {cfg.LOCAL_URL}")
             return
         if os.path.isfile(cert) and os.path.isfile(key):
             if not succeeds("openssl", "x509", "-noout", "-in", cert):
@@ -2720,12 +3264,12 @@ class Ctl:
         else:
             for directory in (os.path.dirname(cert), os.path.dirname(key)):
                 make_dir(directory, "root", user, 0o750)
-            san = f"DNS:{c.DOMAIN},DNS:localhost,IP:127.0.0.1"
-            if re.fullmatch(r"[0-9.]+", c.LISTEN_ADDRESS) and c.LISTEN_ADDRESS not in ("0.0.0.0", "127.0.0.1"):
-                san += f",IP:{c.LISTEN_ADDRESS}"
-            self.run(f"create a self-signed certificate for {san}, valid {c.TLS_DAYS} days",
-                     "openssl", "req", "-x509", "-newkey", "rsa:3072", "-sha256", "-nodes", "-days", c.TLS_DAYS,
-                     "-subj", f"/CN={c.DOMAIN}", "-addext", f"subjectAltName={san}", "-keyout", key, "-out", cert)
+            san = f"DNS:{cfg.DOMAIN},DNS:localhost,IP:127.0.0.1"
+            if re.fullmatch(r"[0-9.]+", cfg.LISTEN_ADDRESS) and cfg.LISTEN_ADDRESS not in ("0.0.0.0", "127.0.0.1"):
+                san += f",IP:{cfg.LISTEN_ADDRESS}"
+            self.run(f"create a self-signed certificate for {san}, valid {cfg.TLS_DAYS} days",
+                     "openssl", "req", "-x509", "-newkey", "rsa:3072", "-sha256", "-nodes", "-days", cfg.TLS_DAYS,
+                     "-subj", f"/CN={cfg.DOMAIN}", "-addext", f"subjectAltName={san}", "-keyout", key, "-out", cert)
             for path in (cert, key):
                 shutil.chown(path, "root", user)
             os.chmod(cert, 0o644)
@@ -2734,30 +3278,30 @@ class Ctl:
             self.die(f"user {user} cannot read {key}", f"fix with: chgrp {user} {key} && chmod 0640 {key}")
 
     def install_client(self):
-        c = self.cfg
-        python, pip = f"{c.CLIENT_VENV}/bin/python", f"{c.CLIENT_VENV}/bin/pip"
+        cfg = self.cfg
+        python, pip = f"{cfg.CLIENT_VENV}/bin/python", f"{cfg.CLIENT_VENV}/bin/pip"
         self.step("TAXII client")
-        if c.TAXII_CLIENT != "cabby":
-            self.info(f"TAXII_CLIENT={c.TAXII_CLIENT}: no TAXII client to install, curl does the requests")
+        if cfg.TAXII_CLIENT != "cabby":
+            self.info(f"TAXII_CLIENT={cfg.TAXII_CLIENT}: no TAXII client to install, curl does the requests")
             return
         system_python = self.python_version("python3")
         if os.access(python, os.X_OK) and not succeeds(python, "-c", "import sys"):
-            self.warn(f"{c.CLIENT_VENV} is broken: recreating it")
-            self.safe_rm(c.CLIENT_VENV)
+            self.warn(f"{cfg.CLIENT_VENV} is broken: recreating it")
+            self.safe_rm(cfg.CLIENT_VENV)
         if not os.access(python, os.X_OK):
-            self.run(f"create virtualenv {c.CLIENT_VENV} (Python {system_python})",
-                     "python3", "-m", "venv", c.CLIENT_VENV)
+            self.run(f"create virtualenv {cfg.CLIENT_VENV} (Python {system_python})",
+                     "python3", "-m", "venv", cfg.CLIENT_VENV)
         self.run("upgrade pip", pip, "install", "--disable-pip-version-check", "-q", "-U", "pip")
-        self.info(f"pip install {c.CABBY_PACKAGE}")
-        if self.try_run(pip, "install", "--disable-pip-version-check", "-q", c.CABBY_PACKAGE):
-            self.err(f"cannot install {c.CABBY_PACKAGE}; end of the pip output:")
+        self.info(f"pip install {cfg.CABBY_PACKAGE}")
+        if self.try_run(pip, "install", "--disable-pip-version-check", "-q", cfg.CABBY_PACKAGE):
+            self.err(f"cannot install {cfg.CABBY_PACKAGE}; end of the pip output:")
             self.print_indented(last_lines(self.run_out, 15))
             self.die("TAXII client not installed",
                      f"misp-cabby 1.0.0 needs Python 3.11 or 3.12 (this system: {system_python})",
                      f"to work without it, set TAXII_CLIENT=curl in {self.config_path}")
         self.client_ok = ""
         self.need_client()
-        self.ok(f"TAXII client misp-cabby {self.client_ok} in {c.CLIENT_VENV}")
+        self.ok(f"TAXII client misp-cabby {self.client_ok} in {cfg.CLIENT_VENV}")
 
     def cmd_install_client(self, args):
         self.lock()
@@ -2765,13 +3309,13 @@ class Ctl:
         self.install_client()
 
     def render_server_yml(self, secret):
-        c = self.cfg
+        cfg = self.cfg
         return f"""---
 # Generated by {GENERATOR} from {self.config_path}.
 # Edit that file and run "{GENERATOR} install" instead of editing this one.
 # OpenTAXII merges this file over its built-in opentaxii/defaults.yml.
 
-domain: {yaml_quote(c.DOMAIN)}
+domain: {yaml_quote(cfg.DOMAIN)}
 
 support_basic_auth: yes
 return_server_error_details: no
@@ -2779,10 +3323,10 @@ return_server_error_details: no
 auth_api:
   class: opentaxii.auth.sqldb.SQLDatabaseAPI
   parameters:
-    db_connection: {yaml_quote(c.AUTH_DB_URL)}
+    db_connection: {yaml_quote(cfg.AUTH_DB_URL)}
     create_tables: yes
     secret: {yaml_quote(secret)}
-    token_ttl_secs: {c.TOKEN_TTL}
+    token_ttl_secs: {cfg.TOKEN_TTL}
 
 # TAXII 2.1 only.
 taxii1: null
@@ -2791,11 +3335,11 @@ taxii2:
   persistence_api:
     class: opentaxii.persistence.sqldb.Taxii2SQLDatabaseAPI
     parameters:
-      db_connection: {yaml_quote(c.DATA_DB_URL)}
+      db_connection: {yaml_quote(cfg.DATA_DB_URL)}
       create_tables: yes
-  title: {yaml_quote(c.SERVER_TITLE)}
-  public_discovery: {"true" if is_yes(c.PUBLIC_DISCOVERY) else "false"}
-  max_content_length: {c.MAX_CONTENT_LENGTH}
+  title: {yaml_quote(cfg.SERVER_TITLE)}
+  public_discovery: {"true" if is_yes(cfg.PUBLIC_DISCOVERY) else "false"}
+  max_content_length: {cfg.MAX_CONTENT_LENGTH}
 
 logging:
   opentaxii: info
@@ -2803,38 +3347,32 @@ logging:
 """
 
     def write_server_config(self):
-        c = self.cfg
-        secret = c.AUTH_SECRET
+        cfg = self.cfg
+        secret = cfg.AUTH_SECRET
         self.step("server configuration")
-        if not secret and os.path.isfile(c.SERVER_YML):
-            with open(c.SERVER_YML) as stream:
-                for line in stream:
-                    match = re.fullmatch(r'\s*secret:\s*"?([^"]*)"?\s*', line.rstrip("\n"))
-                    if match:
-                        secret = match.group(1)
-                        break
-            if secret and secret != "__AUTH_SECRET__":
-                self.info(f"keeping the token signing secret of {c.SERVER_YML}")
-        if not secret or secret == "__AUTH_SECRET__":
+        if not secret:
+            secret = cfg.server_secret()
+            if secret:
+                self.info(f"keeping the token signing secret of {cfg.SERVER_YML}")
+        if not secret or secret == SECRET_PLACEHOLDER:
             secret = os.urandom(32).hex()
             self.info("generated a new token signing secret")
         self.secrets.append(secret)
-        self.install_file(self.render_server_yml(secret), c.SERVER_YML, "root", c.SERVICE_USER, 0o640)
+        self.install_file(self.render_server_yml(secret), cfg.SERVER_YML, "root", cfg.SERVICE_USER, 0o640)
 
     def render_unit(self):
-        c = self.cfg
-        if ":" in c.LISTEN_ADDRESS:
-            bind = f"[{c.LISTEN_ADDRESS}]:{c.LISTEN_PORT}"
+        cfg = self.cfg
+        if ":" in cfg.LISTEN_ADDRESS:
+            bind = f"[{cfg.LISTEN_ADDRESS}]:{cfg.LISTEN_PORT}"
         else:
-            bind = f"{c.LISTEN_ADDRESS}:{c.LISTEN_PORT}"
+            bind = f"{cfg.LISTEN_ADDRESS}:{cfg.LISTEN_PORT}"
         tls_args = ""
-        if is_yes(c.TLS):
-            tls_args = f" \\\n    --certfile {c.TLS_CERT} \\\n    --keyfile {c.TLS_KEY}"
+        if is_yes(cfg.TLS):
+            tls_args = f" \\\n    --certfile {cfg.TLS_CERT} \\\n    --keyfile {cfg.TLS_KEY}"
         after = "network.target"
-        databases = f"{c.AUTH_DB_URL} {c.DATA_DB_URL}"
-        if "mysql" in databases:
+        if "mysql" in cfg.databases:
             after += " mariadb.service mysql.service"
-        elif "postgresql" in databases:
+        elif "postgresql" in cfg.databases:
             after += " postgresql.service"
         return f"""# Generated by {GENERATOR} from {self.config_path}.
 # Edit that file and run "{GENERATOR} install" instead of editing this one.
@@ -2844,13 +3382,13 @@ Documentation=https://github.com/MISP/OpenTAXII
 After={after}
 
 [Service]
-User={c.SERVICE_USER}
-Group={c.SERVICE_USER}
-Environment=OPENTAXII_CONFIG={c.SERVER_YML}
-WorkingDirectory={c.DATA_DIR}
-ExecStart={c.VENV}/bin/gunicorn opentaxii.http:app \\
-    --workers {c.WORKERS} \\
-    --timeout {c.TIMEOUT} \\
+User={cfg.SERVICE_USER}
+Group={cfg.SERVICE_USER}
+Environment=OPENTAXII_CONFIG={cfg.SERVER_YML}
+WorkingDirectory={cfg.DATA_DIR}
+ExecStart={cfg.VENV}/bin/gunicorn opentaxii.http:app \\
+    --workers {cfg.WORKERS} \\
+    --timeout {cfg.TIMEOUT} \\
     --bind {bind} \\
     --config python:opentaxii.http \\
     --log-level info \\
@@ -2863,26 +3401,27 @@ WantedBy=multi-user.target
 """
 
     def write_unit(self):
-        c = self.cfg
+        cfg = self.cfg
         self.step("systemd service")
-        self.install_file(self.render_unit(), c.UNIT_FILE, "root", "root", 0o644)
+        self.install_file(self.render_unit(), cfg.UNIT_FILE, "root", "root", 0o644)
         self.run("systemctl daemon-reload", "systemctl", "daemon-reload")
-        self.run(f"enable {c.SERVICE_NAME} at boot", "systemctl", "enable", c.SERVICE_NAME)
+        self.run(f"enable {cfg.SERVICE_NAME} at boot", "systemctl", "enable", cfg.SERVICE_NAME)
 
     def wait_healthy(self):
-        c = self.cfg
+        cfg = self.cfg
+        local = self.sides["local"]
         state = ""
         for attempt in range(1, 31):
-            self.http("local-anon", "GET", f"{c.LOCAL_URL}/management/health")
-            if self.last.code == "200":
-                self.ok(f"{c.SERVICE_NAME} answers on {c.LOCAL_URL} (after {attempt}s)")
+            self.http(local, "GET", f"{cfg.LOCAL_URL}/management/health", anonymous=True)
+            if self.last.code == 200:
+                self.ok(f"{cfg.SERVICE_NAME} answers on {cfg.LOCAL_URL} (after {attempt}s)")
                 return
-            state = output_of("systemctl", "is-active", c.SERVICE_NAME)
+            state = output_of("systemctl", "is-active", cfg.SERVICE_NAME)
             if state in ("failed", "inactive"):
                 break
             time.sleep(1)
-        self.err(f"{c.SERVICE_NAME} is {state or 'unknown'} and does not answer on {c.LOCAL_URL}")
-        self.http_fail("local-anon", "health check")
+        self.err(f"{cfg.SERVICE_NAME} is {state or 'unknown'} and does not answer on {cfg.LOCAL_URL}")
+        self.http_fail(local, "health check")
         self.show_journal(40)
         raise SystemExit(1)
 
@@ -2893,60 +3432,60 @@ WantedBy=multi-user.target
 
     def do_setup(self):
         """Account, API root and collection from the configuration."""
-        c = self.cfg
-        self.need_side("local")
+        cfg = self.cfg
+        self.need_side(self.sides["local"])
         self.step("account")
-        if not self.server_py("account-ensure", c.LOCAL_USER):
+        if not self.server_py("account-ensure", cfg.LOCAL_USER):
             raise SystemExit(1)
         result = self.server_out.strip()
         if result == "created":
-            self.ok(f"admin account {c.LOCAL_USER} created")
+            self.ok(f"admin account {cfg.LOCAL_USER} created")
         elif result.startswith("updated"):
-            self.ok(f"account {c.LOCAL_USER} updated: {result.removeprefix('updated ')}")
+            self.ok(f"account {cfg.LOCAL_USER} updated: {result.removeprefix('updated ')}")
         else:
-            self.ok(f"account {c.LOCAL_USER} already matches the config")
+            self.ok(f"account {cfg.LOCAL_USER} already matches the config")
 
         self.step("API root")
-        if not self.server_py("root-ensure", c.LOCAL_ROOT_ID, c.LOCAL_ROOT_TITLE, c.LOCAL_ROOT_DESCRIPTION,
-                              c.LOCAL_ROOT_PUBLIC):
+        if not self.server_py("root-ensure", cfg.LOCAL_ROOT_ID, cfg.LOCAL_ROOT_TITLE, cfg.LOCAL_ROOT_DESCRIPTION,
+                              cfg.LOCAL_ROOT_PUBLIC):
             raise SystemExit(1)
         root_id, state, default = read_fields(self.server_out, 3)
         self.ok(f"API root {root_id} {state} (default: {default})")
-        if not c.LOCAL_ROOT_ID:
+        if not cfg.LOCAL_ROOT_ID:
             self.info(f"set LOCAL_ROOT_ID={root_id} in {self.config_path} to pin it")
 
         self.step("collection")
-        if not c.LOCAL_COLLECTION_ID and not c.LOCAL_COLLECTION_TITLE:
+        if not cfg.LOCAL_COLLECTION_ID and not cfg.LOCAL_COLLECTION_TITLE:
             self.info(f"no LOCAL_COLLECTION_ID or LOCAL_COLLECTION_TITLE: no collection created "
-                      f"(later: {self.me} collection-add TITLE)")
+                      f"(later: {self.invoked_as} collection-add TITLE)")
             self.setup_collection = ""
         else:
-            if not self.server_py("collection-ensure", root_id, c.LOCAL_COLLECTION_ID, c.LOCAL_COLLECTION_TITLE,
-                                  c.LOCAL_COLLECTION_DESCRIPTION, c.LOCAL_COLLECTION_ALIAS,
-                                  c.LOCAL_COLLECTION_PUBLIC, c.LOCAL_COLLECTION_PUBLIC_WRITE):
+            if not self.server_py("collection-ensure", root_id, cfg.LOCAL_COLLECTION_ID, cfg.LOCAL_COLLECTION_TITLE,
+                                  cfg.LOCAL_COLLECTION_DESCRIPTION, cfg.LOCAL_COLLECTION_ALIAS,
+                                  cfg.LOCAL_COLLECTION_PUBLIC, cfg.LOCAL_COLLECTION_PUBLIC_WRITE):
                 raise SystemExit(1)
             collection_id, state, _ = read_fields(self.server_out, 3)
             self.ok(f"collection {collection_id} {state}")
-            if not c.LOCAL_COLLECTION_ID:
+            if not cfg.LOCAL_COLLECTION_ID:
                 self.info(f"set LOCAL_COLLECTION_ID={collection_id} in {self.config_path} to pin it")
             self.setup_collection = collection_id
         self.setup_root = root_id
 
     def setup_summary(self):
-        c = self.cfg
+        cfg = self.cfg
+        root_url = f"{cfg.LOCAL_URL}/taxii2/{self.setup_root}/"
         self.step("summary")
-        self.info(f"discovery:   {c.LOCAL_URL}/taxii2/")
-        self.info(f"API root:    {c.LOCAL_URL}/taxii2/{self.setup_root}/")
+        self.info(f"discovery:   {self.sides['local'].discovery_url}")
+        self.info(f"API root:    {root_url}")
         if self.setup_collection:
-            self.info(f"objects:     {c.LOCAL_URL}/taxii2/{self.setup_root}/collections/"
-                      f"{self.setup_collection}/objects/")
-        self.info(f"account:     {c.LOCAL_USER} (password: LOCAL_PASSWORD)")
-        if is_yes(c.TLS):
-            self.info(f"certificate: {c.TLS_CERT} (curl --cacert {c.TLS_CERT} ...)")
+            self.info(f"objects:     {resource_url(root_url, 'objects1', self.setup_collection)}")
+        self.info(f"account:     {cfg.LOCAL_USER} (password: LOCAL_PASSWORD)")
+        if is_yes(cfg.TLS):
+            self.info(f"certificate: {cfg.TLS_CERT} (curl --cacert {cfg.TLS_CERT} ...)")
 
     def install(self, force):
         self.lock()
-        self.need_side("local")
+        self.need_side(self.sides["local"])
         self.preflight()
         self.install_packages()
         self.create_user_and_dirs()
@@ -2966,10 +3505,10 @@ WantedBy=multi-user.target
         self.install(args.force)
 
     def cmd_setup(self, args):
-        c = self.cfg
+        cfg = self.cfg
         self.lock()
-        if not os.path.isfile(c.SERVER_YML) or not os.access(f"{c.VENV}/bin/python", os.X_OK):
-            self.die("OpenTAXII is not installed", f"run: {self.me} install")
+        if not os.path.isfile(cfg.SERVER_YML) or not os.access(f"{cfg.VENV}/bin/python", os.X_OK):
+            self.die("OpenTAXII is not installed", f"run: {self.invoked_as} install")
         self.do_setup()
         self.check_local()
         if self.check_failed:
@@ -2990,11 +3529,11 @@ WantedBy=multi-user.target
         return ""
 
     def cmd_collection_add(self, args):
-        c = self.cfg
-        title = args.title or c.LOCAL_COLLECTION_TITLE
-        description = args.description or c.LOCAL_COLLECTION_DESCRIPTION
-        public = "yes" if args.public else c.LOCAL_COLLECTION_PUBLIC
-        public_write = "yes" if args.public_write else c.LOCAL_COLLECTION_PUBLIC_WRITE
+        cfg = self.cfg
+        title = args.title or cfg.LOCAL_COLLECTION_TITLE
+        description = args.description or cfg.LOCAL_COLLECTION_DESCRIPTION
+        public = "yes" if args.public else cfg.LOCAL_COLLECTION_PUBLIC
+        public_write = "yes" if args.public_write else cfg.LOCAL_COLLECTION_PUBLIC_WRITE
         if not title:
             self.usage_error("collection-add needs a TITLE")
         if args.id and not is_uuid(args.id):
@@ -3005,121 +3544,47 @@ WantedBy=multi-user.target
         if root_id is None:
             raise SystemExit(1)
         if not root_id:
-            self.die("no API root", f"run: {self.me} setup")
+            self.die("no API root", f"run: {self.invoked_as} setup")
         if not self.server_py("collection-add", root_id, args.id or "", title, description, args.alias or "",
                               public, public_write):
             raise SystemExit(1)
         collection_id = read_fields(self.server_out, 2)[0]
+        root_url = f"{cfg.LOCAL_URL}/taxii2/{root_id}/"
         self.ok(f"collection '{title}' created: {collection_id}")
-        self.info(f"objects URL: {c.LOCAL_URL}/taxii2/{root_id}/collections/{collection_id}/objects/")
+        self.info(f"objects URL: {resource_url(root_url, 'objects1', collection_id)}")
         self.info(f"to use it with copy/pull/push, set LOCAL_COLLECTION_ID={collection_id} in {self.config_path}")
 
-    # -- Moving objects ------------------------------------------------------
 
-    def set_pull_options(self, args):
-        """Options of sync, copy and pull, checked."""
-        p = self.pull
-        p.limit = self.cfg.PAGE_LIMIT if args.limit is None else args.limit
-        p.next = args.next or ""
-        p.max_pages = args.max_pages
-        p.match = list(args.match)
-        p.strict = args.strict
-        p.full = getattr(args, "full", False)
-        p.precheck = getattr(args, "precheck", False)
-        refused = getattr(args, "refused", None)
-        if refused:
-            self.cfg.SKIP_REFUSED = "yes" if refused == "--skip-refused" else "no"
-            p.skip_refused_option = refused
-        if p.limit and not POSITIVE.fullmatch(p.limit):
-            self.usage_error("--limit must be a positive number")
-        if not re.fullmatch(r"[0-9]+", p.max_pages):
-            self.usage_error("--max-pages must be a number")
-        p.max_pages = int(p.max_pages)
-        for match in p.match:
-            if "=" not in match:
-                self.usage_error("--match needs FIELD=VALUE, e.g. type=indicator")
-        if args.added_after:
-            stamp = parse_stamp(args.added_after)
-            if stamp is None:
-                self.usage_error("--added-after needs a timestamp such as 2026-01-31T00:00:00Z")
-            p.added_after = format_stamp(stamp)
-        if p.full and p.added_after:
-            self.usage_error("--full and --added-after exclude each other")
+class Transfers:
+    """sync, copy, pull and push: the transfer state (watermarks, refused
+    objects) and running a TransferJob with the TAXII client or curl."""
 
     def rejects_file(self):
         return self.log_path.removesuffix(".log") + "-rejected.jsonl"
 
-    def client_pull_args(self):
-        """Options of this copy or pull for the "_client" helper."""
-        p = self.pull
-        args = []
-        if p.limit:
-            args += ["--limit", p.limit]
-        if p.added_after:
-            args += ["--added-after", p.added_after]
-        if p.next:
-            args += ["--next", p.next]
-        if p.max_pages > 0:
-            args += ["--max-pages", str(p.max_pages)]
-        for match in p.match:
-            args += ["--match", match]
-        if p.strict:
-            args.append("--strict")
-        args += ["--rejects", self.rejects_file()]
-        if self.refused_index:
-            args += ["--refused", self.refused_index]
-        if self.skip_known:
-            args.append("--skip-refused")
-        if p.precheck:
-            args.append("--precheck")
-        return args
-
-    def pull_option_args(self):
-        """The options of this run, for the resume command."""
-        p = self.pull
-        text = ""
-        if p.limit and p.limit != self.cfg.PAGE_LIMIT:
-            text += f" --limit {p.limit}"
-        if p.added_after:
-            text += f" --added-after {shlex.quote(p.added_after)}"
-        for match in p.match:
-            text += f" --match {shlex.quote(match)}"
-        if p.full:
-            text += " --full"
-        if p.skip_refused_option:
-            text += f" {p.skip_refused_option}"
-        if p.precheck:
-            text += " --precheck"
-        return text
-
     def open_state(self):
         """STATE_DIR exists and is writable; when it cannot be, use one in
         the home directory of the user."""
-        c = self.cfg
+        cfg = self.cfg
         if self.state_ok:
             return
-        try:
-            os.makedirs(c.STATE_DIR, exist_ok=True)
-            writable = os.access(c.STATE_DIR, os.W_OK)
-        except OSError:
-            writable = False
-        if not writable:
-            state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-            fallback = f"{state_home}/opentaxii-ctl/state"
-            self.warn(f"cannot write to {c.STATE_DIR}: transfer state goes to {fallback}")
-            c.STATE_DIR = fallback
-            os.makedirs(c.STATE_DIR, exist_ok=True)
-        os.chmod(c.STATE_DIR, 0o700)
+        if not is_writable_dir(cfg.STATE_DIR):
+            fallback = user_state_dir("state")
+            self.warn(f"cannot write to {cfg.STATE_DIR}: transfer state goes to {fallback}")
+            cfg.STATE_DIR = fallback
+            os.makedirs(cfg.STATE_DIR, exist_ok=True)
+        os.chmod(cfg.STATE_DIR, 0o700)
         self.state_ok = True
 
-    def state_file(self, kind, key):
-        """Path of the KIND state file for KEY in STATE_DIR."""
-        return f"{self.cfg.STATE_DIR}/{kind}-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+    def refused_index(self, side):
+        """Path of the index of the objects the SIDE collection refused."""
+        self.open_state()
+        return state_file(self.cfg.STATE_DIR, f"refused-{side.collection_id}", side.collection_url)
 
     def collection_empty(self, side):
         """The SIDE collection holds no object. False when it holds some or
         cannot be read."""
-        if not self.fetch(side, "objects1", self.collection_id[side]):
+        if not self.fetch(side, "objects1", side.collection_id):
             self.detail(f"cannot read the {side} collection to see whether it is empty")
             return False
         try:
@@ -3127,249 +3592,85 @@ WantedBy=multi-user.target
         except (TaxiiError, ValueError, TypeError, AttributeError):
             return False
 
-    def plan_watermark(self, src, dst):
-        """Where this copy starts (pull.added_after) and whether its end may
-        move the watermark. One watermark per source collection, destination
-        collection and set of --match filters."""
-        p = self.pull
-        key = f"source={self.collection_url[src]}\ndestination={self.collection_url[dst]}"
-        for match in sorted(p.match):
-            if match:
-                key += f"\nmatch={match}"
-        self.wm_key = key
-        self.wm_file = self.state_file("watermark", key)
-        self.wm_saved = ""
-        if os.path.isfile(self.wm_file):
-            with open(self.wm_file) as stream:
-                for line in stream:
-                    if line.startswith("added_after="):
-                        self.wm_saved = line.rstrip("\n").removeprefix("added_after=")
-        saved = self.wm_saved
-        self.wm_base = saved
-        self.wm_save = True
-        self.detail(f"watermark file: {self.wm_file} ({saved or 'empty'})")
-        if p.full:
-            self.wm_base = ""
+    def plan_watermark(self, src, dst, options):
+        """The Watermark of a copy from SRC to DST; sets options.added_after
+        where the copy starts."""
+        self.open_state()
+        watermark = Watermark(self.cfg.STATE_DIR, src.collection_url, dst.collection_url, options.match)
+        saved = watermark.saved
+        self.detail(f"watermark file: {watermark.path} ({saved or 'empty'})")
+        if options.full:
+            watermark.base = ""
             self.info("--full: reading every object" + (f" (ignoring the watermark {saved})" if saved else ""))
-        elif p.added_after:
-            if saved and p.added_after > saved:
-                self.wm_save = False
+        elif options.added_after:
+            if saved and options.added_after > saved:
+                watermark.may_move = False
                 self.info(f"--added-after is later than the watermark ({saved}): this run leaves it as it is")
         elif not saved:
             self.info("first copy of this collection: reading every object")
         elif self.collection_empty(dst):
             self.warn(f"the {dst} collection is empty, yet objects up to {saved} were copied before "
                       "(purged or recreated?): reading every object")
-            self.wm_base = ""
+            watermark.base = ""
         else:
-            p.added_after = saved
+            options.added_after = saved
             self.info(f"incremental: objects added to {src} after {saved} (--full reads every object)")
+        return watermark
 
-    def save_watermark(self):
+    def save_watermark(self, watermark):
         """After a copy that read every page, remember where the next one
         starts."""
-        if not self.wm_save:
+        if not watermark.may_move:
             return
-        if not self.pull_complete:
+        if not self.totals.complete:
             self.info("watermark unchanged: this run did not read every page")
             return
-        new = next_watermark(self.wm_base, self.totals.read, self.wm_date, self.wm_stamps)
-        if not new or new == self.wm_saved:
-            self.detail(f"watermark unchanged ({self.wm_saved or 'none'})")
+        new = watermark.next(self.totals)
+        if not new or new == watermark.saved:
+            self.detail(f"watermark unchanged ({watermark.saved or 'none'})")
             return
-        with open(f"{self.wm_file}.tmp", "w") as stream:
-            stream.write("# opentaxii-ctl watermark: sync and copy read objects added after added_after.\n"
-                         "# Delete this file, or run with --full, to read every object again.\n"
-                         f"{self.wm_key}\nadded_after={new}\n"
-                         f"saved={time.strftime('%Y-%m-%d %H:%M:%S %z')} by {self.command}\n")
-        os.replace(f"{self.wm_file}.tmp", self.wm_file)
-        self.wm_moved = True
+        watermark.store(new, self.command)
         self.ok(f"watermark: the next sync reads objects added after {new}")
 
-    def pull_pages(self, src, resume, callback):
-        """GET every page of the SRC collection with curl; call
-        CALLBACK(objects, label) for each non-empty page."""
-        p, t = self.pull, self.totals
-        url = f"{self.collection_url[src]}objects/"
-        page = 0
-        token = p.next
-        while True:
-            page += 1
-            self.resume_hint = resume + (f" --next {shlex.quote(token)}" if token else "")
-            query = []
-            if p.limit:
-                query.append(f"limit={p.limit}")
-            if p.added_after:
-                query.append(f"added_after={p.added_after}")
-            for match in p.match:
-                field, _, value = match.partition("=")
-                query.append(f"match[{field}]={value}")
-            if token:
-                query.append(f"next={token}")
-            self.http(src, "GET", url, query=query)
-            if self.last.code != "200":
-                self.http_fail(src, f"page {page}: pull from {src}")
-                raise SystemExit(1)
-            stamp = self.last.header("X-TAXII-Date-Added-Last")
-            if stamp:
-                self.wm_stamps.append(stamp)
-            if not self.wm_date:
-                self.wm_date = self.last.header("Date")
-            try:
-                objects, more, new_token = parse_page(self.body)
-            except TaxiiError as error:
-                self.err(str(error))
-                self.err(f"page {page}: cannot read the answer of the {src} server")
-                raise SystemExit(1)
-            t.pages = page
-            t.read += len(objects)
-            summary = type_summary(objects)
-            self.info(f"page {page}: {len(objects)} objects from {src} in {secs(self.last.time)} "
-                      f"({human_size(self.last.down)})" + (f": {summary}" if summary else ""))
-            self.detail(f"page {page}: more={yes_no(more)} next={new_token or '-'}")
-            if objects:
-                callback(objects, f"page {page}")
-            if not more:
-                self.pull_complete = True
-                break
-            if not new_token:
-                self.warn(f"the {src} server says there are more objects but sent no 'next' token: stopping")
-                break
-            if new_token == token:
-                self.warn(f"the {src} server sent the same 'next' token twice: stopping")
-                break
-            token = new_token
-            if p.max_pages > 0 and page >= p.max_pages:
-                self.info(f"stopping after {page} pages (--max-pages)")
-                self.info(f"continue with: {resume} --next {shlex.quote(token)}")
-                break
-        self.resume_hint = ""
-
-    def read_status(self):
-        """The TAXII status in self.body, added to the totals; None when the
-        answer is not a TAXII status."""
-        try:
-            status = parse_status(self.body)
-        except (TaxiiError, ValueError, TypeError, AttributeError):
-            return None
-        self.totals.ok += status["ok"]
-        self.totals.failed += status["failed"]
-        self.totals.pending += status["pending"]
-        return status
-
-    def record_refused(self, label, objects, answer):
-        try:
-            Refused(self.refused_index).record(objects, answer)
-        except OSError:
-            self.warn(f"{label}: cannot update the list of refused objects {self.refused_index}")
-
-    def push_envelope(self, dst, objects, label):
-        """POST one envelope with curl, report the status. With skip_known,
-        objects refused in earlier runs are left out first."""
-        index = self.refused_index
-        if self.skip_known and nonempty(index):
-            objects, known = Refused(index).split(objects)
-            if known:
-                self.totals.skipped += len(known)
-                self.info(f"{label}: skipped {len(known)} objects {dst} refused in an earlier run")
-                if not objects:
-                    return
-        self.http(dst, "POST", f"{self.collection_url[dst]}objects/", body=json.dumps({"objects": objects}).encode())
-        code = self.last.code
-        if code in ("400", "422"):
-            if self.pull.strict:
-                self.http_fail(dst, f"{label}: push to {dst}")
-                self.hint("without --strict, the script retries the page object by object and skips the invalid ones")
-                raise SystemExit(1)
-            self.warn(self.http_problem(dst, f"{label}: push to {dst}"))
-            self.isolate_rejected(dst, objects, label)
+    def run_job(self, job, prefix, sides):
+        """Run JOB through the TAXII client when it handles every one of
+        SIDES, else with curl. PREFIX: the command that goes on with it."""
+        report = TransferReport(self, prefix)
+        if all(self.use_client(side) for side in sides):
+            self.info(f"TAXII requests through: TAXII client misp-cabby {self.client_ok}")
+            self.client_transfer(job, report)
             return
-        if code not in ("200", "201", "202"):
-            self.http_fail(dst, f"{label}: push to {dst}")
-            raise SystemExit(1)
-        status = self.read_status()
-        if status is None:
-            self.warn(f"{label}: the {dst} server accepted the request (HTTP {code}) "
-                      "but its answer is not a TAXII status")
-            return
-        if index and (nonempty(index) or status["failed"] > 0):
-            self.record_refused(label, objects, status["answer"])
-        line = f"(status {status['status']}, {secs(self.last.time)})"
-        if status["failed"] > 0:
-            self.warn(f"{label}: {dst} accepted {status['ok']}, refused {status['failed']}, "
-                      f"pending {status['pending']} {line}")
-            for object_id, message in status["failures"]:
-                self.warn(f"  refused {object_id}: {message}")
-        else:
-            self.ok(f"{label}: {dst} accepted {status['ok']}, pending {status['pending']} {line}")
-        self.detail(f"{label}: status id {status['id']}")
+        self.info("TAXII requests through: curl")
+        if job.options.precheck:
+            self.warn("--precheck works with the TAXII client only: ignored")
+            job.options.precheck = False
+        run_transfer(job, lambda ref: CurlCollection(self, self.sides[ref.side]), self.totals, report)
 
-    def isolate_rejected(self, dst, objects, label):
-        """The server refused the whole envelope: push its objects one at a
-        time, keep the refused ones in self.rejects."""
-        url = f"{self.collection_url[dst]}objects/"
-        index = self.refused_index
-        accepted = refused = 0
-        pushed = []
-        self.rejects = self.rejects or self.rejects_file()
-        self.warn(f"{label}: retrying its {len(objects)} objects one by one to find the invalid ones")
-        for obj in objects:
-            envelope = json.dumps({"objects": [obj]})
-            self.http(dst, "POST", url, body=envelope.encode())
-            code = self.last.code
-            if code in ("200", "201", "202"):
-                status = self.read_status()
-                pushed.append(obj)
-                accepted += status["ok"] if status else 0
-            elif code in ("400", "422"):
-                object_id = first_id([obj])
-                message = error_message(self.body)
-                self.warn(f"  refused {object_id}: {message}")
-                with open(self.rejects, "a") as stream:
-                    stream.write(envelope + "\n")
-                if index:
-                    try:
-                        Refused(index).add(obj, message)
-                    except OSError:
-                        self.warn(f"  cannot add {object_id} to the list of refused objects {index}")
-                refused += 1
-                self.totals.failed += 1
-            else:
-                self.http_fail(dst, f"{label}: push of one object to {dst}")
-                raise SystemExit(1)
-        if nonempty(index) and pushed:
-            self.record_refused(label, pushed, {})
-        self.warn(f"{label}: {dst} accepted {accepted}, refused {refused} (saved to {self.rejects})")
-
-    def transfer_summary(self, kind, unit="pages"):
-        t = self.totals
+    def transfer_summary(self, kind, unit="pages", watermark=None):
+        totals = self.totals
         self.step("summary")
-        self.info(f"{t.pages} {unit}, {t.read} objects read")
+        self.info(f"{totals.pages} {unit}, {totals.read} objects read")
         if kind != "push":
             return
-        if t.present > 0:
-            self.info(f"{t.present} already in the destination (--precheck): not sent")
-        if t.skipped > 0:
-            self.info(f"{t.skipped} skipped: refused in an earlier run (--retry-refused sends them again)")
-        if t.failed > 0:
-            self.warn(f"{t.ok} accepted, {t.failed} refused, {t.pending} pending")
+        if totals.present > 0:
+            self.info(f"{totals.present} already in the destination (--precheck): not sent")
+        if totals.skipped > 0:
+            self.info(f"{totals.skipped} skipped: refused in an earlier run (--retry-refused sends them again)")
+        if totals.failed > 0:
+            self.warn(f"{totals.ok} accepted, {totals.failed} refused, {totals.pending} pending")
             if self.rejects:
-                self.info(f"refused objects: {self.rejects} (after fixing them: {self.me} push DST {self.rejects})")
-            if self.wm_moved:
+                self.info(f"refused objects: {self.rejects} (after fixing them: {self.invoked_as} push DST "
+                          f"{self.rejects})")
+            if watermark is not None and watermark.moved:
                 self.info("the next sync starts after them: to try them again, push that file or use --full")
             self.die("some objects were refused: see the WARN lines above")
-        self.ok(f"{t.ok} accepted, {t.pending} pending")
-
-    def side_args(self, role, side):
-        """--src/--dst options of the "_client" helper for SIDE."""
-        return [f"--{role}", side, f"--{role}-root", self.root_url[side],
-                f"--{role}-collection", self.collection_id[side]]
+        self.ok(f"{totals.ok} accepted, {totals.pending} pending")
 
     def cmd_copy(self, args, src=None, dst=None):
-        c, p = self.cfg, self.pull
-        src, dst = src or args.src, dst or args.dst
-        self.set_pull_options(args)
-        if src == dst:
+        cfg = self.cfg
+        src, dst = self.sides[src or args.src], self.sides[dst or args.dst]
+        options = PullOptions.from_args(args, cfg.PAGE_LIMIT)
+        if src is dst:
             self.usage_error("SRC and DST must differ")
         self.need_side(src)
         self.need_side(dst)
@@ -3379,34 +3680,24 @@ WantedBy=multi-user.target
         if not self.collection_access(src, "read") or not self.collection_access(dst, "write"):
             raise SystemExit(1)
         self.step(f"copy {src} to {dst}")
-        self.open_state()
-        self.plan_watermark(src, dst)
-        self.refused_index = self.state_file(f"refused-{self.collection_id[dst]}", self.collection_url[dst])
-        if is_yes(c.SKIP_REFUSED):
-            self.skip_known = True
-        prefix = f"{self.me} copy {src} {dst}{self.pull_option_args()}"
-        if self.use_client(src) and self.use_client(dst):
-            self.info(f"TAXII requests through: TAXII client misp-cabby {self.client_ok}")
-            self.client_transfer(prefix, self.client_pull_args() + self.side_args("src", src)
-                                 + self.side_args("dst", dst))
-        else:
-            self.info("TAXII requests through: curl")
-            if p.precheck:
-                self.warn("--precheck works with the TAXII client only: ignored")
-            self.pull_pages(src, prefix, lambda objects, label: self.push_envelope(dst, objects, label))
-        self.save_watermark()
-        self.transfer_summary("push")
+        watermark = self.plan_watermark(src, dst, options)
+        job = TransferJob(options, source=src.ref(), destination=dst.ref(), rejects=self.rejects_file(),
+                          refused=self.refused_index(dst), skip_refused=options.skip_refused(cfg.SKIP_REFUSED))
+        prefix = f"{self.invoked_as} copy {src} {dst}{options.resume_args(cfg.PAGE_LIMIT)}"
+        self.run_job(job, prefix, (src, dst))
+        self.save_watermark(watermark)
+        self.transfer_summary("push", watermark=watermark)
 
     def cmd_sync(self, args):
         self.cmd_copy(args, "remote", "local")
 
     def cmd_pull(self, args):
-        src, out = args.src, args.file or "-"
-        self.set_pull_options(args)
+        src, out = self.sides[args.src], args.file or "-"
+        options = PullOptions.from_args(args, self.cfg.PAGE_LIMIT)
         self.need_side(src)
         to_stdout = out == "-"
         if not to_stdout:
-            if not self.pull.next:
+            if not options.next:
                 open(out, "w").close()
             else:
                 self.info(f"--next given: appending to {out}")
@@ -3414,52 +3705,32 @@ WantedBy=multi-user.target
         if not self.resolve_collection(src) or not self.collection_access(src, "read"):
             raise SystemExit(1)
         self.step(f"pull from {src}")
-        prefix = f"{self.me} pull {src} {shlex.quote(args.file) if args.file else ''}{self.pull_option_args()}"
-        if self.use_client(src):
-            self.info(f"TAXII requests through: TAXII client misp-cabby {self.client_ok}")
-            extra = self.client_pull_args()
-            out_fd = None
-            if to_stdout:
-                # The helper's standard output carries its progress events:
-                # give it ours as another file descriptor.
-                sys.stdout.flush()
-                out_fd = os.dup(sys.stdout.fileno())
-                extra += ["--out-fd", str(out_fd)]
-            else:
-                extra += ["--out", out]
-            try:
-                self.client_transfer(prefix, extra + self.side_args("src", src), out_fd)
-            finally:
-                if out_fd is not None:
-                    os.close(out_fd)
-        else:
-            self.info("TAXII requests through: curl")
-
-            def save(objects, label):
-                line = json.dumps({"objects": objects}) + "\n"
-                if to_stdout:
-                    sys.stdout.write(line)
-                    sys.stdout.flush()
-                else:
-                    with open(out, "a") as stream:
-                        stream.write(line)
-
-            self.pull_pages(src, prefix, save)
+        prefix = (f"{self.invoked_as} pull {src} {shlex.quote(args.file) if args.file else ''}"
+                  f"{options.resume_args(self.cfg.PAGE_LIMIT)}")
+        job = TransferJob(options, source=src.ref(), out=out)
+        if to_stdout:
+            # The helper's standard output carries its progress events: it
+            # gets ours as another file descriptor.
+            sys.stdout.flush()
+            job.out_fd = os.dup(sys.stdout.fileno())
+        try:
+            self.run_job(job, prefix, (src,))
+        finally:
+            if job.out_fd >= 0:
+                os.close(job.out_fd)
         self.transfer_summary("pull")
         if not to_stdout:
             self.ok(f"saved to {out} (one envelope per line, {human_size(os.path.getsize(out))})")
 
     def cmd_push(self, args):
-        c = self.cfg
-        dst, path = args.dst, args.file
-        batch = c.PUSH_BATCH if args.batch is None else args.batch
-        start = args.start
-        self.pull.strict = args.strict
+        cfg = self.cfg
+        dst, path = self.sides[args.dst], args.file
+        batch = cfg.PUSH_BATCH if args.batch is None else args.batch
         if not os.access(path, os.R_OK):
             self.usage_error(f"cannot read {path}")
         if not POSITIVE.fullmatch(batch):
             self.usage_error("--batch must be a positive number")
-        if not POSITIVE.fullmatch(start):
+        if not POSITIVE.fullmatch(args.start):
             self.usage_error("--start must be a positive number")
         self.need_side(dst)
         self.step(f"read {path}")
@@ -3468,89 +3739,29 @@ WantedBy=multi-user.target
         except (OSError, TaxiiError) as error:
             self.err(str(error))
             self.die(f"cannot read {path}")
-        chunks = batches(objects, int(batch))
-        self.info(f"{len(objects)} objects in {len(chunks)} batches of up to {batch}")
+        self.info(f"{len(objects)} objects in {len(batches(objects, int(batch)))} batches of up to {batch}")
         self.step("collection")
         if not self.resolve_collection(dst) or not self.collection_access(dst, "write"):
             raise SystemExit(1)
         self.step(f"push to {dst}")
-        self.open_state()
-        self.refused_index = self.state_file(f"refused-{self.collection_id[dst]}", self.collection_url[dst])
-        prefix = f"{self.me} push {dst} {shlex.quote(path)} --batch {batch}"
-        if self.use_client(dst):
-            self.info(f"TAXII requests through: TAXII client misp-cabby {self.client_ok}")
-            self.client_transfer(prefix, ["--file", path, "--batch", batch, "--start", start]
-                                 + (["--strict"] if args.strict else [])
-                                 + ["--rejects", self.rejects_file(), "--refused", self.refused_index]
-                                 + self.side_args("dst", dst))
-        else:
-            self.info("TAXII requests through: curl")
-            for number, chunk in enumerate(chunks, 1):
-                if number < int(start):
-                    continue
-                self.resume_hint = f"{prefix} --start {number}"
-                self.totals.pages = number
-                self.push_envelope(dst, chunk, f"batch {number}/{len(chunks)}")
-            self.resume_hint = ""
+        job = TransferJob(PullOptions(strict=args.strict), destination=dst.ref(), file=path, batch=int(batch),
+                          start=int(args.start), rejects=self.rejects_file(), refused=self.refused_index(dst))
+        prefix = f"{self.invoked_as} push {dst} {shlex.quote(path)} --batch {batch}"
+        self.run_job(job, prefix, (dst,))
         self.totals.read = len(objects)
         self.transfer_summary("push", "batches")
 
-    def cmd_collections(self, args):
-        c = self.cfg
-        what = args.what
-        if what in ("local", "all"):
-            self.step("local collections")
-            if os.geteuid() == 0 and os.access(f"{c.VENV}/bin/python", os.X_OK):
-                root_id = self.local_root_id()
-                if root_id is None:
-                    raise SystemExit(1)
-                if not root_id:
-                    self.die("no API root", f"run: {self.me} setup")
-                if not self.server_py("collections", root_id):
-                    raise SystemExit(1)
-                self.info(f"API root {c.LOCAL_URL}/taxii2/{root_id}/")
-                print(f"{'ID':<36} {'OBJECTS':>8} {'PUBLIC':<6} {'PUBLIC-WRITE':<12} TITLE")
-                for line in self.server_out.splitlines():
-                    if line.strip():
-                        collection_id, count, public, public_write, title = read_fields(line, 5)
-                        print(f"{collection_id:<36} {count:>8} {public:<6} {public_write:<12} {title}")
-                sys.stdout.flush()
-            else:
-                self.need_side("local")
-                if not self.resolve_root("local"):
-                    raise SystemExit(1)
-                if not self.fetch("local", "collections"):
-                    self.fetch_fail("local", "list local collections")
-                    raise SystemExit(1)
-                self.info(f"API root {self.root_url['local']}")
-                self.print_collections()
-        if what == "remote" or (what == "all" and c.REMOTE_URL):
-            self.step("remote collections")
-            self.need_side("remote")
-            self.resolve_root("remote")
-            if not self.fetch("remote", "collections"):
-                self.fetch_fail("remote", "list remote collections")
-                raise SystemExit(1)
-            self.info(f"API root {c.REMOTE_URL}")
-            self.print_collections()
 
-    def print_collections(self):
-        rows = self.parsed(parse_collections)
-        if rows is None:
-            raise SystemExit(1)
-        print(f"{'ID':<36} {'READ':<4} {'WRITE':<5} TITLE")
-        for collection_id, can_read, can_write, title in rows:
-            print(f"{collection_id:<36} {can_read:<4} {can_write:<5} {title}")
-        sys.stdout.flush()
-
-    # -- Service and maintenance ---------------------------------------------
+class Service:
+    """status, logs, start, stop, restart, backup, uninstall, purge,
+    reinstall and config."""
 
     def cmd_status(self, args):
-        c, me = self.cfg, self.me
-        name = c.SERVICE_NAME
+        cfg, me = self.cfg, self.invoked_as
+        name = cfg.SERVICE_NAME
         self.step("service")
-        if not os.path.isfile(c.UNIT_FILE):
-            self.warn(f"{name} is not installed ({c.UNIT_FILE} missing)")
+        if not os.path.isfile(cfg.UNIT_FILE):
+            self.warn(f"{name} is not installed ({cfg.UNIT_FILE} missing)")
             return
         state = output_of("systemctl", "is-active", name)
         enabled = output_of("systemctl", "is-enabled", name)
@@ -3562,28 +3773,29 @@ WantedBy=multi-user.target
                     f"memory {human_size(memory if memory.isdigit() else 0)}, {enabled} at boot")
         else:
             self.warn(f"{name}: {state}, {enabled} at boot")
-        python = f"{c.VENV}/bin/python"
+        python = f"{cfg.VENV}/bin/python"
         if os.access(python, os.X_OK):
             versions = output_of(python, "-c", "import sys; from importlib.metadata import version as v; "
                                  'print(v("misp-opentaxii"), v("gunicorn"), "%d.%d.%d" % sys.version_info[:3])')
             opentaxii, gunicorn, version = read_fields(versions or "? ? ?", 3)
             self.info(f"misp-opentaxii {opentaxii}, gunicorn {gunicorn}, Python {version}, script {CTL_VERSION}")
         if self.client_mode == "curl":
-            self.info(f"TAXII requests: curl (TAXII_CLIENT={c.TAXII_CLIENT})")
+            self.info(f"TAXII requests: curl (TAXII_CLIENT={cfg.TAXII_CLIENT})")
         elif self.client_installed():
-            self.info(f"TAXII client: misp-cabby {self.client_version()} in {c.CLIENT_VENV}")
+            self.info(f"TAXII client: misp-cabby {self.client_version()} in {cfg.CLIENT_VENV}")
         else:
-            self.warn(f"TAXII client: not installed in {c.CLIENT_VENV} ('{me} install-client')")
-        if is_yes(c.TLS) and os.path.isfile(c.TLS_CERT):
-            end = output_of("openssl", "x509", "-noout", "-enddate", "-in", c.TLS_CERT)
-            self.info(f"TLS certificate {c.TLS_CERT}: {end.replace('notAfter=', 'valid until ')}")
-        self.http("local-anon", "GET", f"{c.LOCAL_URL}/management/health")
-        if self.last.code == "200":
-            self.ok(f"health {c.LOCAL_URL}: HTTP 200 in {secs(self.last.time)}")
+            self.warn(f"TAXII client: not installed in {cfg.CLIENT_VENV} ('{me} install-client')")
+        if is_yes(cfg.TLS) and os.path.isfile(cfg.TLS_CERT):
+            end = output_of("openssl", "x509", "-noout", "-enddate", "-in", cfg.TLS_CERT)
+            self.info(f"TLS certificate {cfg.TLS_CERT}: {end.replace('notAfter=', 'valid until ')}")
+        local = self.sides["local"]
+        self.http(local, "GET", f"{cfg.LOCAL_URL}/management/health", anonymous=True)
+        if self.last.code == 200:
+            self.ok(f"health {cfg.LOCAL_URL}: HTTP 200 in {secs(self.last.seconds)}")
         else:
-            self.http_fail("local-anon", "health")
-        if os.path.isdir(c.DATA_DIR):
-            self.info(f"data: {(output_of('du', '-sh', c.DATA_DIR).split() or ['?'])[0]} in {c.DATA_DIR}")
+            self.http_fail(local, "health")
+        if os.path.isdir(cfg.DATA_DIR):
+            self.info(f"data: {(output_of('du', '-sh', cfg.DATA_DIR).split() or ['?'])[0]} in {cfg.DATA_DIR}")
 
         self.step("content")
         if not self.server_py("roots"):
@@ -3616,40 +3828,39 @@ WantedBy=multi-user.target
         sys.stderr.flush()
         os.execvp(command[0], command)
 
-    def cmd_start(self, args):
-        self.lock()
-        self.restart_service()
-
     def cmd_restart(self, args):
         self.lock()
         self.restart_service()
+
+    # start restarts a running service: the same command.
+    cmd_start = cmd_restart
 
     def cmd_stop(self, args):
         name = self.cfg.SERVICE_NAME
         self.lock()
         self.step("stop")
         self.run(f"stop {name}", "systemctl", "stop", name)
-        self.ok(f"{name} stopped (it starts again at boot; '{self.me} uninstall' removes it)")
+        self.ok(f"{name} stopped (it starts again at boot; '{self.invoked_as} uninstall' removes it)")
 
     def make_backup(self):
-        c = self.cfg
+        cfg = self.cfg
         self.step("backup")
         base = f"opentaxii-backup-{stamp_now()}"
         stage = f"{self.tmp}/backup/{base}"
-        out = f"{c.BACKUP_DIR}/{base}.tar.gz"
+        out = f"{cfg.BACKUP_DIR}/{base}.tar.gz"
         os.makedirs(f"{stage}/data", exist_ok=True)
-        os.makedirs(c.BACKUP_DIR, exist_ok=True)
+        os.makedirs(cfg.BACKUP_DIR, exist_ok=True)
         # (path, name in the archive, with its content)
         entries = [(stage, base, False)]
-        if os.path.isdir(c.CONF_DIR):
-            entries.append((c.CONF_DIR, f"{base}/conf", True))
+        if os.path.isdir(cfg.CONF_DIR):
+            entries.append((cfg.CONF_DIR, f"{base}/conf", True))
         entries.append((self.config_path, f"{base}/opentaxii-ctl.conf", True))
-        if os.path.isdir(c.STATE_DIR):
-            entries.append((c.STATE_DIR, f"{base}/state", True))
+        if os.path.isdir(cfg.STATE_DIR):
+            entries.append((cfg.STATE_DIR, f"{base}/state", True))
         entries.append((f"{stage}/data", f"{base}/data", False))
-        if os.path.isdir(c.DATA_DIR):
-            for name in sorted(os.listdir(c.DATA_DIR)):
-                path = os.path.join(c.DATA_DIR, name)
+        if os.path.isdir(cfg.DATA_DIR):
+            for name in sorted(os.listdir(cfg.DATA_DIR)):
+                path = os.path.join(cfg.DATA_DIR, name)
                 if name.endswith(".db"):
                     # Consistent copy even while the server writes.
                     copy = f"{stage}/data/{name}"
@@ -3660,30 +3871,28 @@ WantedBy=multi-user.target
                     entries.append((copy, f"{base}/data/{name}", True))
                 else:
                     entries.append((path, f"{base}/data/{name}", True))
-        if not c.AUTH_DB_URL.startswith("sqlite") or not c.DATA_DB_URL.startswith("sqlite"):
+        if not cfg.AUTH_DB_URL.startswith("sqlite") or not cfg.DATA_DB_URL.startswith("sqlite"):
             self.warn("the databases are not SQLite files: back them up with the database tools (mysqldump, pg_dump)")
-        descriptor = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "wb") as stream, tarfile.open(fileobj=stream, mode="w:gz") as tar:
+        with open_private(out, "wb") as stream, tarfile.open(fileobj=stream, mode="w:gz") as tar:
             for path, name, recursive in entries:
                 tar.add(path, arcname=name, recursive=recursive)
-        os.chmod(out, 0o600)
         self.ok(f"backup: {out} ({human_size(os.path.getsize(out))})")
-        self.info(f"restore: tar -xzf {out}, then copy conf/ to {c.CONF_DIR}, data/ to {c.DATA_DIR} "
-                  f"and state/ to {c.STATE_DIR}")
+        self.info(f"restore: tar -xzf {out}, then copy conf/ to {cfg.CONF_DIR}, data/ to {cfg.DATA_DIR} "
+                  f"and state/ to {cfg.STATE_DIR}")
 
     def cmd_backup(self, args):
         self.lock()
         self.make_backup()
 
     def remove_service(self):
-        c = self.cfg
-        name = c.SERVICE_NAME
+        cfg = self.cfg
+        name = cfg.SERVICE_NAME
         self.step("remove service")
-        if os.path.isfile(c.UNIT_FILE) or succeeds("systemctl", "cat", name):
+        if os.path.isfile(cfg.UNIT_FILE) or succeeds("systemctl", "cat", name):
             if self.try_run("systemctl", "disable", "--now", name):
                 self.warn(f"could not stop {name} cleanly (see the log)")
-            if os.path.lexists(c.UNIT_FILE):
-                os.remove(c.UNIT_FILE)
+            if os.path.lexists(cfg.UNIT_FILE):
+                os.remove(cfg.UNIT_FILE)
             self.run("systemctl daemon-reload", "systemctl", "daemon-reload")
             succeeds("systemctl", "reset-failed", name)
             self.ok(f"service {name} stopped and removed")
@@ -3691,48 +3900,49 @@ WantedBy=multi-user.target
             self.ok(f"no {name} service")
 
     def cmd_uninstall(self, args):
-        c = self.cfg
+        cfg, me = self.cfg, self.invoked_as
         self.lock()
         self.remove_service()
         self.step("remove files")
-        self.safe_rm(c.INSTALL_DIR)
-        self.info(f"kept: {c.CONF_DIR} (configuration, TLS), {c.DATA_DIR} (data), user {c.SERVICE_USER}")
-        if not c.CLIENT_VENV.startswith(c.INSTALL_DIR + "/"):
-            self.info(f"kept the TAXII client {c.CLIENT_VENV} (outside {c.INSTALL_DIR})")
-        self.info(f"'{self.me} install' reinstalls with the same data; '{self.me} purge' removes everything")
+        self.safe_rm(cfg.INSTALL_DIR)
+        self.info(f"kept: {cfg.CONF_DIR} (configuration, TLS), {cfg.DATA_DIR} (data), user {cfg.SERVICE_USER}")
+        if not cfg.CLIENT_VENV.startswith(cfg.INSTALL_DIR + "/"):
+            self.info(f"kept the TAXII client {cfg.CLIENT_VENV} (outside {cfg.INSTALL_DIR})")
+        self.info(f"'{me} install' reinstalls with the same data; '{me} purge' removes everything")
 
     def purge(self, backup):
-        c = self.cfg
+        cfg = self.cfg
         self.lock()
-        self.warn(f"purge deletes: service {c.SERVICE_NAME}, {c.INSTALL_DIR}, {c.CONF_DIR} (configuration and "
-                  f"TLS key), {c.DATA_DIR} (all accounts, collections and objects), {c.STATE_DIR} "
-                  f"(sync watermarks), user {c.SERVICE_USER}")
+        self.warn(f"purge deletes: service {cfg.SERVICE_NAME}, {cfg.INSTALL_DIR}, {cfg.CONF_DIR} (configuration and "
+                  f"TLS key), {cfg.DATA_DIR} (all accounts, collections and objects), {cfg.STATE_DIR} "
+                  f"(sync watermarks), user {cfg.SERVICE_USER}")
         if not backup:
             self.warn("--no-backup: nothing will be kept")
         self.confirm("This cannot be undone.", "purge")
-        if backup and (os.path.isdir(c.DATA_DIR) or os.path.isdir(c.CONF_DIR)):
+        if backup and (os.path.isdir(cfg.DATA_DIR) or os.path.isdir(cfg.CONF_DIR)):
             self.make_backup()
         self.remove_service()
         self.step("remove files")
-        for path in (c.INSTALL_DIR, c.CONF_DIR, c.DATA_DIR, c.STATE_DIR):
+        for path in (cfg.INSTALL_DIR, cfg.CONF_DIR, cfg.DATA_DIR, cfg.STATE_DIR):
             self.safe_rm(path)
-        if user_exists(c.SERVICE_USER):
-            self.run(f"delete user {c.SERVICE_USER}", "userdel", c.SERVICE_USER)
-        if not c.AUTH_DB_URL.startswith("sqlite") or not c.DATA_DB_URL.startswith("sqlite"):
-            self.warn(f"the external databases were not dropped: {self.redact(f'{c.AUTH_DB_URL} {c.DATA_DB_URL}')}")
+        if user_exists(cfg.SERVICE_USER):
+            self.run(f"delete user {cfg.SERVICE_USER}", "userdel", cfg.SERVICE_USER)
+        if not cfg.AUTH_DB_URL.startswith("sqlite") or not cfg.DATA_DB_URL.startswith("sqlite"):
+            self.warn(f"the external databases were not dropped: {self.redact(cfg.databases)}")
         if os.path.exists("/tmp/auth.db") or os.path.exists("/tmp/data.db"):
             self.info("/tmp/auth.db and /tmp/data.db are OpenTAXII defaults from commands run without "
                       "OPENTAXII_CONFIG; delete them by hand if unused")
-        self.info(f"kept: the run logs in {c.LOG_DIR} and {self.config_path}")
-        if not c.CLIENT_VENV.startswith(c.INSTALL_DIR + "/") and os.path.isdir(c.CLIENT_VENV):
-            self.info(f"kept the TAXII client {c.CLIENT_VENV} (outside {c.INSTALL_DIR}): delete it by hand if unused")
+        self.info(f"kept: the run logs in {cfg.LOG_DIR} and {self.config_path}")
+        if not cfg.CLIENT_VENV.startswith(cfg.INSTALL_DIR + "/") and os.path.isdir(cfg.CLIENT_VENV):
+            self.info(f"kept the TAXII client {cfg.CLIENT_VENV} (outside {cfg.INSTALL_DIR}): "
+                      "delete it by hand if unused")
 
     def cmd_purge(self, args):
         self.purge(backup=not args.no_backup)
 
     def cmd_reinstall(self, args):
         self.lock()
-        self.need_side("local")
+        self.need_side(self.sides["local"])
         if args.purge:
             self.purge(backup=not args.no_backup)
         else:
@@ -3744,11 +3954,14 @@ WantedBy=multi-user.target
     def cmd_config(self, args):
         print("\n".join(self.config_lines()))
 
-    # -- Support report ------------------------------------------------------
+
+class Report:
+    """report: system, configuration, service, a live check and the recent
+    run logs in one file, secrets redacted."""
 
     def cmd_report(self, args):
-        c = self.cfg
-        out = f"{c.LOG_DIR}/report-{stamp_now()}.txt"
+        cfg = self.cfg
+        out = f"{cfg.LOG_DIR}/report-{stamp_now()}.txt"
         self.step("report")
         self.info("running a full check for the report")
         check = subprocess.run([sys.executable, self.script_path, "-c", self.config_path, "check", "all"],
@@ -3794,7 +4007,7 @@ WantedBy=multi-user.target
         capture("systemd-detect-virt")
         capture("nproc")
         capture("free", "-m")
-        capture("df", "-h", os.path.dirname(c.INSTALL_DIR), os.path.dirname(c.DATA_DIR), "/tmp")
+        capture("df", "-h", os.path.dirname(cfg.INSTALL_DIR), os.path.dirname(cfg.DATA_DIR), "/tmp")
         capture("python3", "--version")
         capture("curl", "--version")
         capture("openssl", "version")
@@ -3811,45 +4024,45 @@ WantedBy=multi-user.target
         add(read(self.config_path))
 
         section("installation")
-        capture("ls", "-la", c.INSTALL_DIR, c.CONF_DIR, f"{c.CONF_DIR}/tls", c.DATA_DIR)
-        capture("id", c.SERVICE_USER)
-        if os.access(f"{c.VENV}/bin/pip", os.X_OK):
-            capture(f"{c.VENV}/bin/python", "--version")
-            capture(f"{c.VENV}/bin/pip", "list", "--disable-pip-version-check")
-        section(f"TAXII client (TAXII_CLIENT={c.TAXII_CLIENT}, this run: {self.client_mode})")
-        if os.access(f"{c.CLIENT_VENV}/bin/pip", os.X_OK):
-            capture(f"{c.CLIENT_VENV}/bin/python", "--version")
-            capture(f"{c.CLIENT_VENV}/bin/pip", "list", "--disable-pip-version-check")
+        capture("ls", "-la", cfg.INSTALL_DIR, cfg.CONF_DIR, f"{cfg.CONF_DIR}/tls", cfg.DATA_DIR)
+        capture("id", cfg.SERVICE_USER)
+        if os.access(f"{cfg.VENV}/bin/pip", os.X_OK):
+            capture(f"{cfg.VENV}/bin/python", "--version")
+            capture(f"{cfg.VENV}/bin/pip", "list", "--disable-pip-version-check")
+        section(f"TAXII client (TAXII_CLIENT={cfg.TAXII_CLIENT}, this run: {self.client_mode})")
+        if os.access(f"{cfg.CLIENT_VENV}/bin/pip", os.X_OK):
+            capture(f"{cfg.CLIENT_VENV}/bin/python", "--version")
+            capture(f"{cfg.CLIENT_VENV}/bin/pip", "list", "--disable-pip-version-check")
         else:
-            add(f"no virtualenv in {c.CLIENT_VENV}")
-        section(c.UNIT_FILE)
-        capture("cat", c.UNIT_FILE)
-        section(c.SERVER_YML)
-        capture("cat", c.SERVER_YML)
+            add(f"no virtualenv in {cfg.CLIENT_VENV}")
+        section(cfg.UNIT_FILE)
+        capture("cat", cfg.UNIT_FILE)
+        section(cfg.SERVER_YML)
+        capture("cat", cfg.SERVER_YML)
         section("TLS certificate")
-        if os.path.isfile(c.TLS_CERT):
+        if os.path.isfile(cfg.TLS_CERT):
             capture("openssl", "x509", "-noout", "-subject", "-issuer", "-dates", "-ext", "subjectAltName",
-                    "-in", c.TLS_CERT)
+                    "-in", cfg.TLS_CERT)
         else:
-            add(f"no {c.TLS_CERT}")
+            add(f"no {cfg.TLS_CERT}")
         capture("ls", "-la", "/tmp/auth.db", "/tmp/data.db")
 
-        section(f"transfer state ({c.STATE_DIR})")
-        capture("ls", "-la", c.STATE_DIR)
-        for path in sorted(glob.glob(f"{c.STATE_DIR}/watermark-*")):
+        section(f"transfer state ({cfg.STATE_DIR})")
+        capture("ls", "-la", cfg.STATE_DIR)
+        for path in sorted(glob.glob(f"{cfg.STATE_DIR}/watermark-*")):
             if os.path.isfile(path):
                 add(f"--- {path}")
                 add(read(path))
-        for path in sorted(glob.glob(f"{c.STATE_DIR}/refused-*")):
+        for path in sorted(glob.glob(f"{cfg.STATE_DIR}/refused-*")):
             if os.path.isfile(path):
                 add(f"--- {path}: {len(read(path).splitlines())} refused objects")
 
         section("service")
-        capture("systemctl", "status", "--no-pager", "-l", "-n", "0", c.SERVICE_NAME)
+        capture("systemctl", "status", "--no-pager", "-l", "-n", "0", cfg.SERVICE_NAME)
         capture("systemctl", "show", "-p", "ActiveState,SubState,Result,ExecMainStatus,NRestarts,ActiveEnterTimestamp",
-                c.SERVICE_NAME)
+                cfg.SERVICE_NAME)
         section("journal (last 300 lines)")
-        capture("journalctl", "-u", c.SERVICE_NAME, "-n", "300", "--no-pager", "-o", "short-iso")
+        capture("journalctl", "-u", cfg.SERVICE_NAME, "-n", "300", "--no-pager", "-o", "short-iso")
 
         section("live check")
         add(check)
@@ -3865,13 +4078,172 @@ WantedBy=multi-user.target
                 add(last_lines(read(trace), 400))
 
         report = self.redact_stream("".join(parts)) + "\n"
-        descriptor = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w") as stream:
+        with open_private(out) as stream:
             stream.write(report)
         self.ok(f"report: {out} ({human_size(len(report.encode()))})")
-        self.info("secrets from the config are replaced by ***; skim it before sending")
+        self.info("secrets from the config and the token signing secret are replaced by ***; "
+                  "skim it before sending")
 
-    # -- Main ----------------------------------------------------------------
+
+class Ctl(Output, Processes, Http, TaxiiRequests, Checks, Installation, Transfers, Service, Report):
+    """One run: configuration, log, temporary files, and the state its parts
+    share. Methods named cmd_* are the commands."""
+
+    def __init__(self, options):
+        self.invoked_as = sys.argv[0]
+        self.prog = os.path.basename(self.invoked_as)
+        self.script_path = os.path.realpath(__file__)
+        self.script_dir = os.path.dirname(self.script_path)
+        self.config_path = options.config or ""
+        self.verbose = options.verbose
+        self.debug = options.debug
+        self.assume_yes = options.yes
+        self.force_curl = options.curl
+        self.command = options.command
+        # Output
+        self.step_name = "start"
+        self.start_time = self.step_start = time.monotonic()
+        self.log_path = ""
+        self.log_stream = None
+        self.secrets = []
+        self.check_failed = 0
+        self.resume_hint = ""
+        # Configuration: load_config
+        self.cfg = Config(CONFIG_DEFAULTS)
+        self.client_mode = ""
+        self.sides = {}
+        # Processes
+        self.tmp = ""
+        self.lock_stream = None
+        self.run_out = ""
+        self.server_out = ""
+        self.setup_root = ""
+        self.setup_collection = ""
+        # HTTP and TAXII requests
+        self.last = HttpResult()
+        self.body = b""
+        self.fetch_via = ""
+        self.client_err = ""
+        self.client_ok = ""
+        self.client_http_warned = set()
+        # Transfers
+        self.totals = TransferStats()
+        self.rejects = ""
+        self.state_ok = False
+
+    # -- Configuration -------------------------------------------------------
+
+    def load_config(self):
+        path = (self.config_path or os.environ.get("OPENTAXII_CTL_CONFIG")
+                or os.path.join(self.script_dir, "opentaxii-ctl.conf"))
+        if not os.path.isfile(path):
+            self.die(f"configuration file not found: {path}",
+                     f"copy opentaxii-ctl.conf.example to {self.script_dir}/opentaxii-ctl.conf "
+                     "and edit it, or pass -c FILE")
+        path = self.config_path = os.path.realpath(path)
+        with open(path, "rb") as stream:
+            raw = stream.read()
+        if b"\r" in raw:
+            self.die(f"{path} has Windows line endings: passwords would end with a hidden carriage return",
+                     f"fix with: sed -i 's/\\r$//' {path}")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            self.die(f"{path} is not UTF-8 text ({error})")
+        try:
+            cfg, unknown = Config.parse(text, path)
+        except ConfigError as error:
+            self.die(f"cannot read {path}: {error}",
+                     "shell syntax: KEY=value; quote values that hold spaces or $ ` \" \\ "
+                     "with single quotes: LOCAL_PASSWORD='p@ss $word'")
+        # Settings in the file that the script does not know: typos.
+        for name in unknown:
+            self.warn(f"unknown setting {name} in {path} (typo?)")
+        cfg.derive(self.script_dir)
+        problems = cfg.problems()
+        if problems:
+            for problem in problems:
+                self.err(f"config: {problem}")
+            self.die(f"fix {path} and run again")
+        self.cfg = cfg
+        self.client_mode = "curl" if self.force_curl else cfg.TAXII_CLIENT
+        self.secrets = cfg.secrets()
+        self.sides = {"local": LocalSide(cfg, self.invoked_as), "remote": RemoteSide(cfg, self.invoked_as)}
+
+    def config_lines(self):
+        return self.cfg.lines() + [f"{'(this run) TAXII requests':<30} {self.client_mode}"]
+
+    # -- The run -------------------------------------------------------------
+
+    def init_run(self):
+        cfg = self.cfg
+        self.tmp = tempfile.mkdtemp(prefix="opentaxii-ctl.")
+        if not is_writable_dir(cfg.LOG_DIR):
+            cfg.LOG_DIR = user_state_dir()
+            if not is_writable_dir(cfg.LOG_DIR):
+                cfg.LOG_DIR = f"{tempfile.gettempdir()}/opentaxii-ctl-{os.geteuid()}"
+                os.makedirs(cfg.LOG_DIR, exist_ok=True)
+        os.chmod(cfg.LOG_DIR, 0o700)
+        self.log_path = f"{cfg.LOG_DIR}/{stamp_now()}-{self.command}.log"
+        self.log_stream = open_private(self.log_path, "a")
+        latest = f"{cfg.LOG_DIR}/latest.log"
+        link = f"{latest}.{os.getpid()}"
+        os.symlink(os.path.basename(self.log_path), link)
+        os.replace(link, latest)
+        # Keep the newest LOG_KEEP run logs (and their traces).
+        for old in self.run_logs()[int(cfg.LOG_KEEP):]:
+            for path in (old, old.removesuffix(".log") + ".trace"):
+                if os.path.lexists(path):
+                    os.remove(path)
+
+        release = os_release()
+        system = release.get("PRETTY_NAME") or " ".join(os.uname()[i] for i in (0, 2))
+        self.log_stream.write(
+            f"# opentaxii-ctl {CTL_VERSION}, {file_sha256(self.script_path)[:16]}\n"
+            f"# command: {self.redact(shlex.join([self.prog] + sys.argv[1:]))}\n"
+            f"# user: {pwd.getpwuid(os.geteuid()).pw_name}, host: {socket.gethostname()}, pwd: {os.getcwd()}\n"
+            f"# system: {system}, python {sys.version.split()[0]}\n"
+        )
+        for line in self.config_lines():
+            self.log_stream.write(f"# {line}\n")
+        self.log_stream.flush()
+
+        if self.debug:
+            trace = self.log_path.removesuffix(".log") + ".trace"
+            self.info(f"debug trace: {trace}")
+            self.start_trace(trace)
+        self.write_curl_configs()
+        self.write_client_config()
+
+    def run_logs(self):
+        """Run logs in LOG_DIR, newest first."""
+        try:
+            names = os.listdir(self.cfg.LOG_DIR)
+        except OSError:
+            return []
+        paths = [os.path.join(self.cfg.LOG_DIR, name) for name in names
+                 if name.endswith(".log") and "-" in name and not os.path.islink(os.path.join(self.cfg.LOG_DIR, name))]
+        return sorted(paths, key=lambda path: os.path.getmtime(path), reverse=True)
+
+    def finish(self, rc):
+        """End of the run: result line, temporary files."""
+        sys.settrace(None)
+        if self.log_path:
+            self.detail(f"step took {int(time.monotonic() - self.step_start)}s")
+            total = int(time.monotonic() - self.start_time)
+            if rc == 0:
+                self.emit("DONE", C_GREEN, f"{self.command} finished in {total}s")
+            else:
+                if rc in (130, 143):
+                    self.emit("FAIL", C_RED, f"{self.command} interrupted in step '{self.step_name}'")
+                else:
+                    self.emit("FAIL", C_RED, f"{self.command} failed in step '{self.step_name}' "
+                                             f"(exit {rc}) after {total}s")
+                if self.resume_hint:
+                    self.hint(f"resume with: {self.resume_hint}")
+                print(f"  log:     {self.log_path}\n  support: {self.invoked_as} report", file=sys.stderr)
+        if self.tmp and os.path.isdir(self.tmp):
+            shutil.rmtree(self.tmp, ignore_errors=True)
 
     def main(self, options):
         """Run the command of OPTIONS. Returns the exit code."""
@@ -3885,6 +4257,9 @@ WantedBy=multi-user.target
             if self.command not in ("config", "logs"):
                 self.init_run()
             getattr(self, "cmd_" + self.command.replace("-", "_"))(options)
+        except UsageError as error:
+            print_usage_error(self.prog, error)
+            rc = 2
         except SystemExit as exc:
             rc = exit_code(exc.code)
         except KeyboardInterrupt:
@@ -3896,139 +4271,40 @@ WantedBy=multi-user.target
         return rc
 
 
-def nonempty(path):
-    return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 0
-
-
-def read_fields(text, count):
-    """Like the shell's read: COUNT fields of the first line of TEXT, the
-    last one taking the rest of the line; "" for missing fields."""
-    line = text.split("\n", 1)[0]
-    fields = line.split(None, count - 1)
-    if fields:
-        fields[-1] = fields[-1].strip()
-    return fields + [""] * (count - len(fields))
-
-
-def sqlite_backup(source, target):
-    import sqlite3
-
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
-    try:
-        dst = sqlite3.connect(target)
-        try:
-            src.backup(dst)
-        finally:
-            dst.close()
-    finally:
-        src.close()
-
-
-def exit_code(code):
-    """SystemExit.code -> exit status."""
-    if code is None:
-        return 0
-    if isinstance(code, int):
-        return code
-    print(code, file=sys.stderr)
-    return 1
-
-
 # ---------------------------------------------------------------------------
-# Command line
+# Command line. build_parser() describes every command and option; "help"
+# shows them by section (help_text).
 # ---------------------------------------------------------------------------
 
-USAGE = """\
+SECTION_INSTALL = "Install and set up"
+SECTION_CHECK = "Check and inspect"
+SECTION_MOVE = "Move objects (SRC and DST are local or remote)"
+SECTION_SERVICE = "Service and removal"
+SECTION_SUPPORT = "Support"
+HELP_WIDTH = 79
+HELP_INTRO = """\
 opentaxii-ctl {version} - install, check and feed an OpenTAXII (TAXII 2.1) server
 
 Usage: {prog} [options] COMMAND [arguments]
        {prog} COMMAND -h       options of one command
-
-Options (before or after the command):
-  -c, --config FILE   configuration (default: opentaxii-ctl.conf next to the
-                      script, or $OPENTAXII_CTL_CONFIG)
-  -v, --verbose       show the output of apt, pip, systemctl and HTTP details
-  -d, --debug         also write a call trace and HTTP headers next to the log
-  -y, --yes           do not ask for confirmation
-      --curl          send TAXII requests with curl instead of the TAXII client
-  -h, --help          this help
-
-Install and set up:
-  install [--force]        packages, virtualenv, TLS, server config, systemd
-                           service, then account, API root and collection from
-                           the config. Rerun it after changing the config.
-                           --force reinstalls the OpenTAXII package.
-  install-client           only the TAXII client (misp-cabby) in CLIENT_VENV
-  setup                    only (re)create the account, API root and collection;
-                           stores LOCAL_PASSWORD on the server
-  collection-add [TITLE] [DESCRIPTION] [--id UUID] [--alias A] [--public] [--public-write]
-                           add a local collection (defaults: LOCAL_COLLECTION_*)
-
-Check and inspect:
-  check [local|remote|all]        service, TLS, credentials and collection access
-  status                          service, versions, collections, object counts
-  collections [local|remote|all]  list collections
-  config                          effective configuration, secrets hidden
-  logs [LINES] [-f]               server journal
-
-Move objects (SRC and DST are local or remote):
-  sync [OPTIONS]                  copy remote local
-  copy SRC DST [OPTIONS]          read SRC page by page, push each page to DST
-  pull SRC [FILE] [OPTIONS]       save SRC as JSON lines, one envelope per page
-                                  (FILE omitted or -: standard output)
-  push DST FILE [--batch N] [--start N] [--strict]
-                                  push a JSON file (envelope, bundle, object
-                                  list) or JSON lines, N objects per request
-  OPTIONS for sync, copy and pull:
-    --limit N            objects per page (default: PAGE_LIMIT, else the server's)
-    --added-after TIME   only objects added after TIME (2026-01-31T00:00:00Z)
-    --match FIELD=VALUE  TAXII filter, repeatable: --match type=indicator
-    --next TOKEN         start at this page (failed runs print the command)
-    --max-pages N        stop after N pages
-  OPTIONS for sync and copy only:
-    --full               read every object, not only those added since the
-                         last complete run
-    --skip-refused       leave out objects the destination refused in an
-                         earlier run (default: SKIP_REFUSED in the config)
-    --retry-refused      send them again
-    --precheck           ask the destination which objects it already has
-                         (manifest) and send only the others; TAXII client only
-  sync and copy are incremental: after a run that read every page, they save
-  the latest date_added seen (watermark, in STATE_DIR) and the next run asks
-  only for objects added after it. One watermark per source collection,
-  destination collection and set of --match filters.
-  When a server refuses a page because of invalid objects, sync, copy and
-  push retry that page object by object, keep the refused objects in a
-  -rejected.jsonl file next to the run log, and go on. --strict stops instead.
-
-Service and removal:
-  start | stop | restart
-  backup                   configuration and databases to BACKUP_DIR
-  uninstall                remove service and virtualenv; keep config, data, user
-  reinstall [--purge] [--no-backup] [--force]
-                           uninstall + install; --purge starts from scratch
-  purge [--no-backup]      remove service, virtualenv, config, TLS, data and
-                           user (backup first unless --no-backup)
-
-Support:
-  report                   bundle system info, config, service state, journal,
-                           a live check and the recent run logs into one file,
-                           secrets redacted
-
-TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby).
-When it fails without an answer from the server, the script repeats the
-request with curl and shows what curl sees (TLS or connection error). curl
-handles the requests itself with --curl, TAXII_CLIENT=curl, and for http://
-URLs, which misp-cabby refuses.
-
-Each run logs to LOG_DIR (default /var/log/opentaxii-ctl; latest.log is the
-last run). On failure the script prints the failed step and command.
 """
-
-ROOT_COMMANDS = ("install", "install-client", "setup", "uninstall", "purge", "reinstall", "start", "stop",
-                 "restart", "backup", "collection-add", "status", "report", "logs")
+MOVE_NOTES = (
+    "sync and copy are incremental: after a run that read every page, they save the latest date_added seen "
+    "(watermark, in STATE_DIR) and the next run asks only for objects added after it. One watermark per source "
+    "collection, destination collection and set of --match filters.",
+    "When a server refuses a page because of invalid objects, sync, copy and push retry that page object by "
+    "object, keep the refused objects in a -rejected.jsonl file next to the run log, and go on. --strict stops "
+    "instead.",
+)
+CLOSING_NOTES = (
+    "TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby). When it fails without an answer "
+    "from the server, the script repeats the request with curl and shows what curl sees (TLS or connection "
+    "error). curl handles the requests itself with --curl, TAXII_CLIENT=curl, and for http:// URLs, which "
+    "misp-cabby refuses.",
+    "Each run logs to LOG_DIR (default /var/log/opentaxii-ctl; latest.log is the last run). On failure the "
+    "script prints the failed step and command.",
+)
 GLOBAL_DEFAULTS = {"config": "", "verbose": False, "debug": False, "yes": False, "curl": False}
-SIDES = ("local", "remote")
 
 
 def build_parser(prog):
@@ -4076,21 +4352,32 @@ def build_parser(prog):
 
     parser = argparse.ArgumentParser(prog=prog, usage="%(prog)s [options] COMMAND [arguments]",
                                      add_help=False, parents=[common])
-    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("-h", "--help", action="store_true", help="this help")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    # For help_text: the commands by section, and the options every command
+    # shares.
+    parser.sections = {}
+    parser.shared = {"global": common, "transfer": (pull, copy)}
 
-    def command(name, description, parents=()):
-        return commands.add_parser(name, prog=f"{prog} {name}", description=description, help=description,
-                                   parents=[common, *parents])
+    def command(name, description, section, parents=(), root=False):
+        """A command; ROOT: it must run as root."""
+        sub = commands.add_parser(name, prog=f"{prog} {name}", description=description, help=description,
+                                  parents=[common, *parents])
+        sub.set_defaults(needs_root=root)
+        if section:
+            parser.sections.setdefault(section, []).append((name, sub))
+        return sub
 
-    command("help", "this help")
-    command("version", "version of the script")
+    command("help", "this help", None)
     sub = command("install", "packages, virtualenv, TLS, server config, systemd service, then account, API root "
-                             "and collection from the config; rerun it after changing the config")
+                             "and collection from the config; rerun it after changing the config",
+                  SECTION_INSTALL, root=True)
     sub.add_argument("--force", action="store_true", help="reinstall the OpenTAXII package")
-    command("install-client", "only the TAXII client (misp-cabby) in CLIENT_VENV")
-    command("setup", "only (re)create the account, API root and collection; stores LOCAL_PASSWORD on the server")
-    sub = command("collection-add", "add a local collection (defaults: LOCAL_COLLECTION_*)")
+    command("install-client", "only the TAXII client (misp-cabby) in CLIENT_VENV", SECTION_INSTALL, root=True)
+    command("setup", "only (re)create the account, API root and collection; stores LOCAL_PASSWORD on the server",
+            SECTION_INSTALL, root=True)
+    sub = command("collection-add", "add a local collection (defaults: LOCAL_COLLECTION_*)", SECTION_INSTALL,
+                  root=True)
     sub.add_argument("title", nargs="?", metavar="TITLE")
     sub.add_argument("description", nargs="?", metavar="DESCRIPTION")
     sub.add_argument("--id", metavar="UUID", help="collection ID (default: random)")
@@ -4098,24 +4385,26 @@ def build_parser(prog):
     sub.add_argument("--public", action="store_true", help="anyone may read it")
     sub.add_argument("--public-write", action="store_true", help="anyone may write to it")
 
-    sub = command("check", "service, TLS, credentials and collection access")
+    sub = command("check", "service, TLS, credentials and collection access", SECTION_CHECK)
     sub.add_argument("what", nargs="?", choices=("local", "remote", "all"), default="all")
-    command("status", "service, versions, collections, object counts")
-    sub = command("collections", "list collections")
+    command("status", "service, versions, collections, object counts", SECTION_CHECK, root=True)
+    sub = command("collections", "list collections", SECTION_CHECK)
     sub.add_argument("what", nargs="?", choices=("local", "remote", "all"), default="all")
-    command("config", "effective configuration, secrets hidden")
-    sub = command("logs", "server journal")
+    command("config", "effective configuration, secrets hidden", SECTION_CHECK)
+    sub = command("logs", "server journal", SECTION_CHECK, root=True)
     sub.add_argument("lines", nargs="?", metavar="LINES", help="number of lines (default: 100)")
     sub.add_argument("-f", "--follow", action="store_true", help="follow the journal")
 
-    command("sync", "copy remote local", (pull, copy))
-    sub = command("copy", "read SRC page by page, push each page to DST", (pull, copy))
+    command("sync", "copy remote local", SECTION_MOVE, (pull, copy))
+    sub = command("copy", "read SRC page by page, push each page to DST", SECTION_MOVE, (pull, copy))
     sub.add_argument("src", choices=SIDES, metavar="SRC", help="local or remote")
     sub.add_argument("dst", choices=SIDES, metavar="DST", help="local or remote")
-    sub = command("pull", "save SRC as JSON lines, one envelope per page", (pull,))
+    sub = command("pull", "save SRC as JSON lines, one envelope per page (FILE omitted or -: standard output)",
+                  SECTION_MOVE, (pull,))
     sub.add_argument("src", choices=SIDES, metavar="SRC", help="local or remote")
     sub.add_argument("file", nargs="?", metavar="FILE", help="output file (omitted or -: standard output)")
-    sub = command("push", "push a JSON file (envelope, bundle, object list) or JSON lines")
+    sub = command("push", "push a JSON file (envelope, bundle, object list) or JSON lines, N objects per request",
+                  SECTION_MOVE)
     sub.add_argument("dst", choices=SIDES, metavar="DST", help="local or remote")
     sub.add_argument("file", metavar="FILE")
     sub.add_argument("--batch", metavar="N", help="objects per request (default: PUSH_BATCH)")
@@ -4124,20 +4413,94 @@ def build_parser(prog):
                      help="stop at the first batch the destination refuses, instead of retrying it "
                           "object by object")
 
-    command("start", "start the service")
-    command("stop", "stop the service")
-    command("restart", "restart the service")
-    command("backup", "configuration and databases to BACKUP_DIR")
-    command("uninstall", "remove service and virtualenv; keep config, data, user")
-    sub = command("reinstall", "uninstall + install")
+    command("start", "start the service", SECTION_SERVICE, root=True)
+    command("stop", "stop the service", SECTION_SERVICE, root=True)
+    command("restart", "restart the service", SECTION_SERVICE, root=True)
+    command("backup", "configuration and databases to BACKUP_DIR", SECTION_SERVICE, root=True)
+    command("uninstall", "remove service and virtualenv; keep config, data, user", SECTION_SERVICE, root=True)
+    sub = command("reinstall", "uninstall + install; --purge starts from scratch", SECTION_SERVICE, root=True)
     sub.add_argument("--purge", action="store_true", help="start from scratch: purge first")
     sub.add_argument("--no-backup", action="store_true", help="with --purge: no backup first")
     sub.add_argument("--force", action="store_true", help="reinstall the OpenTAXII package")
-    sub = command("purge", "remove service, virtualenv, config, TLS, data and user")
+    sub = command("purge", "remove service, virtualenv, config, TLS, data and user (backup first unless "
+                           "--no-backup)", SECTION_SERVICE, root=True)
     sub.add_argument("--no-backup", action="store_true", help="do not back up first")
     command("report", "bundle system info, config, service state, journal, a live check and the recent run "
-                      "logs into one file, secrets redacted")
+                      "logs into one file, secrets redacted", SECTION_SUPPORT, root=True)
+    command("version", "version of the script", SECTION_SUPPORT)
     return parser
+
+
+def help_item(term, text, indent, width):
+    """Help lines: TERM, indented, then TEXT wrapped in a column WIDTH
+    characters after the indent (below TERM when TERM is longer)."""
+    column = indent + width + 1
+    lines = textwrap.wrap(text, HELP_WIDTH - column) or [""]
+    head = " " * indent + term
+    if len(head) >= column:
+        return [head] + [" " * column + line for line in lines]
+    return [head.ljust(column) + lines[0]] + [" " * column + line for line in lines[1:]]
+
+
+def option_term(action):
+    """-c, --config FILE"""
+    term = ", ".join(action.option_strings)
+    if action.nargs != 0:
+        term += f" {action.metavar or action.dest.upper()}"
+    return term
+
+
+def synopsis(name, sub, common, transfer):
+    """NAME and its own arguments: copy SRC DST [OPTIONS], where [OPTIONS]
+    stands for the TRANSFER options; the COMMON options are left out."""
+    # argparse lists the arguments of a parser in _actions only. A parser
+    # shares the action objects of its parents.
+    global_options = {id(action) for action in common._actions}
+    transfer_options = {id(action) for parent in transfer for action in parent._actions}
+    words = [name]
+    options = False
+    for action in sub._actions:
+        if isinstance(action, argparse._HelpAction) or id(action) in global_options:
+            continue
+        if id(action) in transfer_options:
+            options = True
+            continue
+        if not action.option_strings:
+            word = action.metavar or "|".join(action.choices or ()) or action.dest.upper()
+            words.append(f"[{word}]" if action.nargs == "?" else word)
+        elif action.nargs == 0:
+            words.append(f"[{action.option_strings[0]}]")
+        else:
+            words.append(f"[{action.option_strings[0]} {action.metavar or action.dest.upper()}]")
+    if options:
+        words.append("[OPTIONS]")
+    return " ".join(words)
+
+
+def help_text(parser, prog):
+    """The text of "help": every command and option, from PARSER."""
+    common = parser.shared["global"]
+    transfer = parser.shared["transfer"]
+    lines = [HELP_INTRO.format(version=CTL_VERSION, prog=prog), "Options (before or after the command):"]
+    help_option = next(action for action in parser._actions if "--help" in action.option_strings)
+    for action in [*common._actions, help_option]:
+        lines += help_item(option_term(action), action.help, 2, 19)
+    for section, commands in parser.sections.items():
+        lines += ["", f"{section}:"]
+        for name, sub in commands:
+            lines += help_item(synopsis(name, sub, common, transfer), sub.description, 2, 31)
+        if section != SECTION_MOVE:
+            continue
+        for options in transfer:
+            group = options._action_groups[-1]
+            lines.append(f"  {group.title.replace('options', 'OPTIONS', 1)}:")
+            for action in group._group_actions:
+                lines += help_item(option_term(action), action.help, 4, 20)
+        for note in MOVE_NOTES:
+            lines += textwrap.wrap(note, HELP_WIDTH, initial_indent="  ", subsequent_indent="  ")
+    for note in CLOSING_NOTES:
+        lines += [""] + textwrap.wrap(note, HELP_WIDTH)
+    return "\n".join(lines) + "\n"
 
 
 def main(argv=None):
@@ -4149,20 +4512,21 @@ def main(argv=None):
         server_main(argv[1:])
         return 0
     prog = os.path.basename(sys.argv[0])
-    options = build_parser(prog).parse_args(argv)
+    parser = build_parser(prog)
+    options = parser.parse_args(argv)
     for name, default in GLOBAL_DEFAULTS.items():
         if not hasattr(options, name):
             setattr(options, name, default)
     if options.help or options.command in (None, "help"):
-        print(USAGE.format(version=CTL_VERSION, prog=prog), end="")
+        print(help_text(parser, prog), end="")
         return 0
     if options.command == "version":
         print(f"opentaxii-ctl {CTL_VERSION}")
         return 0
-    ctl = Ctl(options)
-    if options.command in ROOT_COMMANDS and os.geteuid() != 0:
-        ctl.usage_error(f"'{options.command}' must run as root")
-    return ctl.main(options)
+    if getattr(options, "needs_root", False) and os.geteuid() != 0:
+        print_usage_error(prog, f"'{options.command}' must run as root")
+        return 2
+    return Ctl(options).main(options)
 
 
 if __name__ == "__main__":
