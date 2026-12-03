@@ -1953,7 +1953,7 @@ fetch_fail() {
 client_hint() {
     case $1 in
         *"Expected a TAXII 2.1 JSON response"*)
-            echo "the answer is not 'application/taxii+json;version=2.1' (curl saw Content-Type: ${HTTP_CTYPE:-none}): not a TAXII 2.1 endpoint, or a login page or proxy in between" ;;
+            echo "the answer is not 'application/taxii+json;version=2.1' (the server sent Content-Type: ${HTTP_CTYPE:-none}): not a TAXII 2.1 endpoint, or a login page or proxy in between" ;;
         *"Expected HTTP 202"* | *"Expected HTTP 200"*)
             echo "the server answered with another success code than TAXII 2.1 requires; --curl accepts any 2xx" ;;
         *"absolute HTTPS endpoint"*)
@@ -1990,7 +1990,19 @@ client_failure() {
         info "  the server answered HTTP ${e[6]} (Content-Type: ${e[7]}): ${e[8]}"
     fi
     url=${e[3]}
-    if [[ ${e[2]} != GET ]]; then
+    if [[ ${e[6]} != - ]]; then
+        # The server answered: its status says what went wrong, and curl
+        # would only wait for the same answer again. The hints read it.
+        HTTP_CODE=${e[6]} HTTP_ERR=""
+        HTTP_CTYPE=${e[7]#-}
+        url=-
+    elif [[ ${e[4]} == ReadTimeout ]]; then
+        # No answer in time: curl would wait just as long for nothing.
+        HTTP_CODE=000 HTTP_CTYPE=""
+        HTTP_ERR="read timed out after ${HTTP_TIMEOUT}s"
+        info "  no answer within ${HTTP_TIMEOUT}s (HTTP_TIMEOUT): not repeating the request with curl"
+        url=-
+    elif [[ ${e[2]} != GET ]]; then
         # Do not send objects twice: a GET of the collection shows the same
         # connection, TLS, credential and permission problems.
         url=${e[9]}
@@ -3831,10 +3843,10 @@ Support:
                            secrets redacted
 
 TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby).
-When it fails, the script repeats the request with curl and shows what curl
-sees (HTTP code, TLS or connection error, Content-Type). curl handles the
-requests itself with --curl, TAXII_CLIENT=curl, and for http:// URLs, which
-misp-cabby refuses.
+When it fails without an answer from the server, the script repeats the
+request with curl and shows what curl sees (TLS or connection error). curl
+handles the requests itself with --curl, TAXII_CLIENT=curl, and for http://
+URLs, which misp-cabby refuses.
 
 Each run logs to LOG_DIR (default /var/log/opentaxii-ctl; latest.log is the
 last run). On failure the script prints the failed step, line and command.

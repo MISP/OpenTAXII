@@ -61,10 +61,10 @@ When a client request fails, the script shows, in this order:
 
 1. the client's exception;
 2. what the server answered (HTTP status, `Content-Type`, error message);
-3. the same request repeated with curl, which gives the HTTP code or the exact connection or TLS error (`(7) Couldn't connect`, `(60) SSL certificate problem`…);
+3. when the server didn't answer at all, the same request repeated with curl, which gives the exact connection or TLS error (`(7) Couldn't connect`, `(60) SSL certificate problem`…);
 4. a hint.
 
-For a failed POST, curl sends a GET of the collection instead, so objects aren't sent twice.
+curl doesn't repeat a request the server answered (the HTTP status already says what went wrong), nor one that got no answer within `HTTP_TIMEOUT`: it would only wait as long again. For a failed POST, curl sends a GET of the collection instead, so objects aren't sent twice.
 
 curl makes the requests itself:
 
@@ -120,7 +120,7 @@ The terminal shows each step and its result. Every run also writes a log file:
 
 - **Location:** `LOG_DIR`, `/var/log/opentaxii-ctl` by default. `latest.log` points at the most recent run.
 - **Contents:** the effective configuration (secrets masked), every command run with its output and exit code, and every HTTP request (`cabby:` or `curl:`) with its status, timing and size.
-- **On failure:** the script prints the step that failed, the function and line, the command and its exit code. For a failed TAXII request, it also prints the client error and what curl sees for the same request. When it recognises the cause, it adds a `HINT` line. Recognised causes include a wrong password, an HTTP/HTTPS mismatch, a certificate problem, a wrong collection ID, the server being down, a non-TAXII answer, and an invalid STIX object.
+- **On failure:** the script prints the step that failed, the function and line, the command and its exit code. For a failed TAXII request, it also prints the client error, the server's answer, or what curl sees for the same request when there was none. When it recognises the cause, it adds a `HINT` line. Recognised causes include a wrong password, an HTTP/HTTPS mismatch, a certificate problem, a wrong collection ID, the server being down, a remote proxy giving up on a slow page, a non-TAXII answer, and an invalid STIX object.
 
 For more detail:
 
