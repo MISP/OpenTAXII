@@ -12,7 +12,7 @@ It needs Python 3.10 or later and nothing beyond the standard library: the syste
 
 `opentaxii-ctl.conf` holds passwords and tokens in plain text. It's ignored by git. Keep it next to the script, readable by root only.
 
-The configuration file uses shell syntax: `KEY=value`, single or double quotes, `$NAME` for an earlier setting or an environment variable, and `#` comments. The script reads it itself and refuses anything else, such as `$(…)` or an unquoted space.
+The configuration file uses shell syntax: `KEY=value`, single or double quotes, `$NAME` for an earlier setting or an environment variable, `~` for a home directory (at the start of a value or after `:`), and `#` comments. The script reads it itself and refuses anything else, such as `$(…)` or an unquoted space.
 
 ## Quick start
 
@@ -141,7 +141,7 @@ To get help, run `./opentaxii-ctl.py report` and send the file it prints. The re
 - a fresh `check`;
 - the last runs' logs and traces.
 
-Values of `LOCAL_PASSWORD`, `REMOTE_TOKEN`, `REMOTE_PASSWORD` and the token signing secret are replaced by `***`, as are `Authorization` headers and passwords in URLs (database and proxy URLs included). The trace files themselves stay unredacted on the machine (mode 0600).
+Values of `LOCAL_PASSWORD`, `REMOTE_TOKEN`, `REMOTE_PASSWORD` and the token signing secret are replaced by `***`, as are `Authorization` headers and passwords in URLs (database and proxy URLs included). `opentaxii-ctl.py` redacts its trace files the same way when it writes them. Those of `opentaxii-ctl.sh` stay unredacted on the machine (mode 0600).
 
 ## Exposing the server later
 
@@ -163,8 +163,9 @@ The whole file runs under those interpreters too. Keep it compatible with Python
 
 To add a command:
 
-1. Write a `cmd_NAME(self, args)` method of the `Ctl` class. Dashes in the command name become underscores.
-2. Add its parser to `build_parser()` and a line to `USAGE`.
-3. If it needs root, add it to `ROOT_COMMANDS`.
+1. Write a `cmd_NAME(self, args)` method of the `Ctl` class, in the part it belongs to. Dashes in the command name become underscores.
+2. Add its parser to `build_parser()`, with its section of `help` and `root=True` if it needs root. `help` is written from the parsers.
 
-The `Ctl` methods handle logging (`step`, `info`, `ok`, `warn`, `die`), running external commands (`run`) and TAXII requests (`fetch` and `fetch_fail` for one resource through the client or curl, `resolve_collection`).
+`Ctl` is made of one class per area: `Output` (logging: `step`, `info`, `ok`, `warn`, `die`), `Processes` (external commands: `run`), `Http` (curl), `TaxiiRequests` (`fetch` and `fetch_fail` for one resource through the client or curl, `resolve_collection`), `Checks`, `Installation`, `Transfers`, `Service` and `Report`. `LocalSide` and `RemoteSide` hold what differs between the two sides.
+
+`sync`, `copy`, `pull` and `push` describe the transfer as a `TransferJob`, which `run_transfer()` runs the same way with misp-cabby (in the `_client` helper) and with curl (in the script). Each transport only provides a collection endpoint: `CabbyCollection` and `CurlCollection`.
