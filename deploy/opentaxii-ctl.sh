@@ -22,6 +22,16 @@ SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SCRIPT_PATH
 readonly SCRIPT_DIR=${SCRIPT_PATH%/*}
 readonly PROG=${0##*/}
+# The Python environment next to the script, made by setup-env.sh: its Python
+# runs the helpers, and its misp-cabby makes the TAXII requests.
+readonly ENV_DIR=$SCRIPT_DIR/venv
+readonly SETUP_ENV=$SCRIPT_DIR/setup-env.sh
+if [[ -x $ENV_DIR/bin/python ]]; then
+    PYTHON=$ENV_DIR/bin/python
+else
+    PYTHON=python3
+fi
+readonly PYTHON
 
 CONFIG=""
 VERBOSE=0
@@ -195,7 +205,7 @@ on_exit() {
 
 CONFIG_KEYS=(
     OPENTAXII_VERSION OPENTAXII_PACKAGE GUNICORN_PACKAGE EXTRA_PIP_PACKAGES
-    TAXII_CLIENT CABBY_PACKAGE CLIENT_VENV
+    TAXII_CLIENT
     INSTALL_DIR CONF_DIR DATA_DIR SERVICE_NAME SERVICE_USER
     DOMAIN LISTEN_ADDRESS LISTEN_PORT WORKERS TIMEOUT MAX_CONTENT_LENGTH
     TLS TLS_CERT TLS_KEY TLS_DAYS
@@ -216,8 +226,6 @@ set_defaults() {
     GUNICORN_PACKAGE="gunicorn>=23.0.0"
     EXTRA_PIP_PACKAGES=""
     TAXII_CLIENT=cabby
-    CABBY_PACKAGE="misp-cabby==1.0.0"
-    CLIENT_VENV=""
     INSTALL_DIR=/opt/opentaxii
     CONF_DIR=/etc/opentaxii
     DATA_DIR=/var/lib/opentaxii
@@ -327,7 +335,6 @@ load_config() {
         OPENTAXII_PACKAGE=$SCRIPT_DIR/$OPENTAXII_PACKAGE
     fi
     VENV=$INSTALL_DIR/venv
-    CLIENT_VENV=${CLIENT_VENV:-$INSTALL_DIR/client}
     CLIENT_MODE=$TAXII_CLIENT
     if (( FORCE_CURL )); then CLIENT_MODE=curl; fi
     SERVER_YML=$CONF_DIR/opentaxii.yml
@@ -391,9 +398,6 @@ load_config() {
         cabby | curl) ;;
         *) problems+=("TAXII_CLIENT must be cabby or curl, not '$TAXII_CLIENT'") ;;
     esac
-    if [[ ! $CLIENT_VENV =~ ^/[A-Za-z0-9._/-]+$ ]]; then
-        problems+=("CLIENT_VENV must be an absolute path without spaces, not '$CLIENT_VENV'")
-    fi
     case $REMOTE_AUTH in
         bearer | basic | none) ;;
         *) problems+=("REMOTE_AUTH must be bearer, basic or none, not '$REMOTE_AUTH'") ;;
@@ -1671,7 +1675,7 @@ PY
 }
 
 taxii_py() {
-    python3 -I "$TMP/taxii.py" "$@"
+    "$PYTHON" -I "$TMP/taxii.py" "$@"
 }
 
 # server_py COMMAND ARGS...: server-side helper; output in $TMP/server.out.
@@ -1878,23 +1882,23 @@ write_client_config() {
         OTC_LOCAL_CA=$local_ca OTC_REMOTE_URL=$REMOTE_URL OTC_REMOTE_AUTH=$REMOTE_AUTH \
         OTC_REMOTE_TOKEN=$REMOTE_TOKEN OTC_REMOTE_USER=$REMOTE_USER \
         OTC_REMOTE_PASSWORD=$REMOTE_PASSWORD OTC_REMOTE_CA=$REMOTE_CA OTC_REMOTE_INSECURE=$insecure \
-        python3 -I "$TMP/taxii.py" client-config "$TMP/client.json"
+        "$PYTHON" -I "$TMP/taxii.py" client-config "$TMP/client.json"
 }
 
 client_py() {
-    "$CLIENT_VENV/bin/python" -I "$TMP/client.py" "$TMP/client.json" "$@"
+    "$ENV_DIR/bin/python" -I "$TMP/client.py" "$TMP/client.json" "$@"
 }
 
 # need_client: the TAXII client is installed, or stop with what to do.
 need_client() {
     if [[ -n $CLIENT_OK ]]; then return 0; fi
-    if [[ -x $CLIENT_VENV/bin/python ]] && "$CLIENT_VENV/bin/python" -c 'import cabby.client21' >/dev/null 2>&1; then
-        CLIENT_OK=$("$CLIENT_VENV/bin/python" -c 'from importlib.metadata import version; print(version("misp-cabby"))' 2>/dev/null || echo "?")
-        detail "TAXII client: misp-cabby $CLIENT_OK in $CLIENT_VENV"
+    if [[ -x $ENV_DIR/bin/python ]] && "$ENV_DIR/bin/python" -c 'import cabby.client21' >/dev/null 2>&1; then
+        CLIENT_OK=$("$ENV_DIR/bin/python" -c 'from importlib.metadata import version; print(version("misp-cabby"))' 2>/dev/null || echo "?")
+        detail "TAXII client: misp-cabby $CLIENT_OK in $ENV_DIR"
         return 0
     fi
-    die "the TAXII client (misp-cabby) is not installed in $CLIENT_VENV" \
-        "install it with: $0 install-client (install does it too)" \
+    die "the TAXII client (misp-cabby) is not installed in $ENV_DIR" \
+        "set it up with: $SETUP_ENV" \
         "or use curl: add --curl to the command, or set TAXII_CLIENT=curl in $CONFIG"
 }
 
@@ -2388,6 +2392,10 @@ preflight() {
     if ! command -v apt-get >/dev/null; then
         die "apt-get not found" "install python3-venv, curl, openssl and ca-certificates by hand, then rerun"
     fi
+    if [[ $CLIENT_MODE == cabby ]]; then
+        need_client
+        ok "TAXII client: misp-cabby $CLIENT_OK in $ENV_DIR"
+    fi
 
     listeners=$(ss -Hltnp "sport = :$LISTEN_PORT" 2>/dev/null || true)
     if [[ -n $listeners ]]; then
@@ -2551,42 +2559,6 @@ install_tls() {
     if ! runuser -u "$SERVICE_USER" -- test -r "$TLS_KEY"; then
         die "user $SERVICE_USER cannot read $TLS_KEY" "fix with: chgrp $SERVICE_USER $TLS_KEY && chmod 0640 $TLS_KEY"
     fi
-}
-
-install_client() {
-    local system_python
-    step "TAXII client"
-    if [[ $TAXII_CLIENT != cabby ]]; then
-        info "TAXII_CLIENT=$TAXII_CLIENT: no TAXII client to install, curl does the requests"
-        return 0
-    fi
-    system_python=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')
-    if [[ -x $CLIENT_VENV/bin/python ]] && ! "$CLIENT_VENV/bin/python" -c 'import sys' >/dev/null 2>&1; then
-        warn "$CLIENT_VENV is broken: recreating it"
-        safe_rm "$CLIENT_VENV"
-    fi
-    if [[ ! -x $CLIENT_VENV/bin/python ]]; then
-        run "create virtualenv $CLIENT_VENV (Python $system_python)" python3 -m venv "$CLIENT_VENV"
-    fi
-    run "upgrade pip" "$CLIENT_VENV/bin/pip" install --disable-pip-version-check -q -U pip
-    info "pip install $CABBY_PACKAGE"
-    if ! try_run "$CLIENT_VENV/bin/pip" install --disable-pip-version-check -q "$CABBY_PACKAGE"; then
-        err "cannot install $CABBY_PACKAGE; end of the pip output:"
-        tail -n 15 "$TMP/run.out" | redact_stream | sed -e '/^$/d' -e 's/^/    /' >&2
-        die "TAXII client not installed" \
-            "misp-cabby 1.0.0 needs Python 3.11 or 3.12 (this system: $system_python)" \
-            "to work without it, set TAXII_CLIENT=curl in $CONFIG"
-    fi
-    CLIENT_OK=""
-    need_client
-    ok "TAXII client misp-cabby $CLIENT_OK in $CLIENT_VENV"
-}
-
-cmd_install_client() {
-    (( $# == 0 )) || usage_error "install-client takes no argument"
-    lock
-    install_packages
-    install_client
 }
 
 yaml_quote() {
@@ -2798,7 +2770,6 @@ cmd_install() {
     install_packages
     create_user_and_dirs
     install_venv "$force"
-    install_client
     install_tls
     write_server_config
     write_unit
@@ -3456,10 +3427,10 @@ cmd_status() {
     fi
     if [[ $CLIENT_MODE == curl ]]; then
         info "TAXII requests: curl (TAXII_CLIENT=$TAXII_CLIENT)"
-    elif [[ -x $CLIENT_VENV/bin/python ]] && "$CLIENT_VENV/bin/python" -c 'import cabby.client21' >/dev/null 2>&1; then
-        info "TAXII client: misp-cabby $("$CLIENT_VENV/bin/python" -c 'from importlib.metadata import version; print(version("misp-cabby"))') in $CLIENT_VENV"
+    elif [[ -x $ENV_DIR/bin/python ]] && "$ENV_DIR/bin/python" -c 'import cabby.client21' >/dev/null 2>&1; then
+        info "TAXII client: misp-cabby $("$ENV_DIR/bin/python" -c 'from importlib.metadata import version; print(version("misp-cabby"))') in $ENV_DIR"
     else
-        warn "TAXII client: not installed in $CLIENT_VENV ('$0 install-client')"
+        warn "TAXII client: not installed in $ENV_DIR (run $SETUP_ENV)"
     fi
     if is_yes "$TLS" && [[ -f $TLS_CERT ]]; then
         info "TLS certificate $TLS_CERT: $(openssl x509 -noout -enddate -in "$TLS_CERT" | sed 's/notAfter=/valid until /')"
@@ -3579,9 +3550,6 @@ cmd_uninstall() {
     step "remove files"
     safe_rm "$INSTALL_DIR"
     info "kept: $CONF_DIR (configuration, TLS), $DATA_DIR (data), user $SERVICE_USER"
-    if [[ $CLIENT_VENV != "$INSTALL_DIR"/* ]]; then
-        info "kept the TAXII client $CLIENT_VENV (outside $INSTALL_DIR)"
-    fi
     info "'$0 install' reinstalls with the same data; '$0 purge' removes everything"
 }
 
@@ -3611,10 +3579,7 @@ do_purge() {
     if [[ -e /tmp/auth.db || -e /tmp/data.db ]]; then
         info "/tmp/auth.db and /tmp/data.db are OpenTAXII defaults from commands run without OPENTAXII_CONFIG; delete them by hand if unused"
     fi
-    info "kept: the run logs in $LOG_DIR and $CONFIG"
-    if [[ $CLIENT_VENV != "$INSTALL_DIR"/* && -d $CLIENT_VENV ]]; then
-        info "kept the TAXII client $CLIENT_VENV (outside $INSTALL_DIR): delete it by hand if unused"
-    fi
+    info "kept: the run logs in $LOG_DIR, $CONFIG and the environment $ENV_DIR"
 }
 
 cmd_purge() {
@@ -3703,6 +3668,7 @@ cmd_report() {
         capture free -m
         capture df -h "${INSTALL_DIR%/*}" "${DATA_DIR%/*}" /tmp
         capture python3 --version
+        echo "python helpers: $PYTHON"
         capture curl --version
         capture openssl version
         echo "bash $BASH_VERSION"
@@ -3722,12 +3688,12 @@ cmd_report() {
             capture "$VENV/bin/python" --version
             capture "$VENV/bin/pip" list --disable-pip-version-check
         fi
-        section "TAXII client (TAXII_CLIENT=$TAXII_CLIENT, this run: $CLIENT_MODE)"
-        if [[ -x $CLIENT_VENV/bin/pip ]]; then
-            capture "$CLIENT_VENV/bin/python" --version
-            capture "$CLIENT_VENV/bin/pip" list --disable-pip-version-check
+        section "environment $ENV_DIR (TAXII_CLIENT=$TAXII_CLIENT, this run: $CLIENT_MODE)"
+        if [[ -x $ENV_DIR/bin/pip ]]; then
+            capture "$ENV_DIR/bin/python" --version
+            capture "$ENV_DIR/bin/pip" list --disable-pip-version-check
         else
-            echo "no virtualenv in $CLIENT_VENV"
+            echo "no virtualenv in $ENV_DIR: run $SETUP_ENV"
         fi
         section "$UNIT_FILE"
         capture cat "$UNIT_FILE"
@@ -3799,7 +3765,6 @@ Install and set up:
                            service, then account, API root and collection from
                            the config. Rerun it after changing the config.
                            --force reinstalls the OpenTAXII package.
-  install-client           only the TAXII client (misp-cabby) in CLIENT_VENV
   setup                    only (re)create the account, API root and collection;
                            stores LOCAL_PASSWORD on the server
   collection-add [TITLE] [DESCRIPTION] [--id UUID] [--alias A] [--public] [--public-write]
@@ -3856,11 +3821,12 @@ Support:
                            a live check and the recent run logs into one file,
                            secrets redacted
 
-TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby).
-When it fails without an answer from the server, the script repeats the
-request with curl and shows what curl sees (TLS or connection error). curl
-handles the requests itself with --curl, TAXII_CLIENT=curl, and for http://
-URLs, which misp-cabby refuses.
+TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby),
+which setup-env.sh installs in venv/ next to the script. When it fails without
+an answer from the server, the script repeats the request with curl and shows
+what curl sees (TLS or connection error). curl handles the requests itself
+with --curl, TAXII_CLIENT=curl, and for http:// URLs, which misp-cabby
+refuses.
 
 Each run logs to LOG_DIR (default /var/log/opentaxii-ctl; latest.log is the
 last run). On failure the script prints the failed step, line and command.
@@ -3898,7 +3864,7 @@ main() {
         usage_error "unknown command '$COMMAND'"
     fi
     case $COMMAND in
-        install | install-client | setup | uninstall | purge | reinstall | start | stop | restart | backup | \
+        install | setup | uninstall | purge | reinstall | start | stop | restart | backup | \
             collection-add | status | report | logs)
             need_root ;;
     esac

@@ -24,9 +24,8 @@ EXTRA_PIP_PACKAGES=
 
 # TAXII requests: cabby (misp-cabby, TAXII 2.1 client; curl explains its
 # failures) or curl. misp-cabby only speaks HTTPS: curl handles http:// URLs.
+# setup-env.sh installs misp-cabby in venv/ next to the script.
 TAXII_CLIENT=cabby
-CABBY_PACKAGE="misp-cabby==1.0.0"
-CLIENT_VENV=                    # default $INSTALL_DIR/client
 
 INSTALL_DIR=/opt/opentaxii      # virtualenv in $INSTALL_DIR/venv
 CONF_DIR=/etc/opentaxii         # opentaxii.yml and tls/

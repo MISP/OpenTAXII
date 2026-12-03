@@ -10,10 +10,11 @@ prints the step and the command that failed, and a hint when the cause is
 recognised. "opentaxii-ctl.py report" bundles logs and diagnostics with
 secrets redacted.
 
-Standard library only, Python 3.10 or later. The same file also runs as two
-helpers, which the script starts itself:
-- "_client": TAXII 2.1 requests made with misp-cabby, in the client
-  virtualenv (CLIENT_VENV);
+Standard library only, Python 3.10 or later. setup-env.sh sets up its Python
+environment, venv/ next to this script: the script runs with its Python when
+it exists. The same file also runs as two helpers, which the script starts
+itself:
+- "_client": TAXII 2.1 requests made with misp-cabby, in that environment;
 - "_server": account, API root and collection changes made with OpenTAXII,
   in the server virtualenv, as the service user.
 
@@ -56,6 +57,10 @@ if sys.version_info < (3, 10):
     sys.exit("opentaxii-ctl needs Python 3.10 or later")
 
 CTL_VERSION = "0.1.0"
+# The Python environment next to the script, made by setup-env.sh: its Python
+# runs the script, and its misp-cabby makes the TAXII requests ("_client").
+ENV_NAME = "venv"
+SETUP_ENV = "setup-env.sh"
 TAXII_MT = "application/taxii+json;version=2.1"
 GENERATOR = "opentaxii-ctl.py"
 POSITIVE = re.compile(r"[1-9][0-9]*")
@@ -910,7 +915,7 @@ class Events:
 class ClientHelper:
     """The "_client" helper: a misp-cabby client per side of the
     configuration, and the description of a failed request for the script.
-    Imports misp-cabby: only runs in CLIENT_VENV."""
+    Imports misp-cabby: only runs in the environment of setup-env.sh."""
 
     def __init__(self, config):
         import requests
@@ -1275,8 +1280,6 @@ CONFIG_DEFAULTS = {
     "GUNICORN_PACKAGE": "gunicorn>=23.0.0",
     "EXTRA_PIP_PACKAGES": "",
     "TAXII_CLIENT": "cabby",
-    "CABBY_PACKAGE": "misp-cabby==1.0.0",
-    "CLIENT_VENV": "",
     "INSTALL_DIR": "/opt/opentaxii",
     "CONF_DIR": "/etc/opentaxii",
     "DATA_DIR": "/var/lib/opentaxii",
@@ -1529,7 +1532,6 @@ class Config:
         if "://" not in package and not package.startswith("/") and package.endswith(".whl"):
             self.OPENTAXII_PACKAGE = os.path.join(script_dir, package)
         self.VENV = f"{self.INSTALL_DIR}/venv"
-        self.CLIENT_VENV = self.CLIENT_VENV or f"{self.INSTALL_DIR}/client"
         self.SERVER_YML = f"{self.CONF_DIR}/opentaxii.yml"
         self.UNIT_FILE = f"/etc/systemd/system/{self.SERVICE_NAME}.service"
         self.TLS_CERT = self.TLS_CERT or f"{self.CONF_DIR}/tls/cert.pem"
@@ -1576,8 +1578,6 @@ class Config:
                 problems.append(f"{key} must be lowercase letters, digits, - or _, not '{getattr(self, key)}'")
         if self.TAXII_CLIENT not in ("cabby", "curl"):
             problems.append(f"TAXII_CLIENT must be cabby or curl, not '{self.TAXII_CLIENT}'")
-        if not SAFE_PATH.fullmatch(self.CLIENT_VENV):
-            problems.append(f"CLIENT_VENV must be an absolute path without spaces, not '{self.CLIENT_VENV}'")
         if self.REMOTE_AUTH not in REMOTE_AUTHS:
             problems.append(f"REMOTE_AUTH must be {', '.join(list(REMOTE_AUTHS)[:-1])} or {list(REMOTE_AUTHS)[-1]}, "
                             f"not '{self.REMOTE_AUTH}'")
@@ -2567,15 +2567,15 @@ class TaxiiRequests:
         self.write_private("client.json", json.dumps(config))
 
     def client_cmd(self, *args):
-        return [f"{self.cfg.CLIENT_VENV}/bin/python", "-I", self.script_path, "_client",
+        return [self.env_python, "-I", self.script_path, "_client",
                 f"{self.tmp}/client.json", *args]
 
     def client_installed(self):
-        python = f"{self.cfg.CLIENT_VENV}/bin/python"
+        python = self.env_python
         return os.access(python, os.X_OK) and succeeds(python, "-c", "import cabby.client21")
 
     def client_version(self):
-        return output_of(f"{self.cfg.CLIENT_VENV}/bin/python", "-c",
+        return output_of(self.env_python, "-c",
                          "from importlib.metadata import version; print(version('misp-cabby'))") or "?"
 
     def need_client(self):
@@ -2584,10 +2584,10 @@ class TaxiiRequests:
             return
         if self.client_installed():
             self.client_ok = self.client_version()
-            self.detail(f"TAXII client: misp-cabby {self.client_ok} in {self.cfg.CLIENT_VENV}")
+            self.detail(f"TAXII client: misp-cabby {self.client_ok} in {self.env_dir}")
             return
-        self.die(f"the TAXII client (misp-cabby) is not installed in {self.cfg.CLIENT_VENV}",
-                 f"install it with: {self.invoked_as} install-client (install does it too)",
+        self.die(f"the TAXII client (misp-cabby) is not installed in {self.env_dir}",
+                 f"set it up with: {self.setup_env}",
                  f"or use curl: add --curl to the command, or set TAXII_CLIENT=curl in {self.config_path}")
 
     def need_side(self, side):
@@ -3100,7 +3100,7 @@ class Checks:
 
 
 class Installation:
-    """install, install-client, setup and collection-add."""
+    """install, setup and collection-add."""
 
     def curl_error(self, *args):
         """None when curl ARGS succeeds, else its error message."""
@@ -3128,6 +3128,9 @@ class Installation:
                 self.warn(f"system: {name}: only Debian and Ubuntu are tested (apt-get is used)")
         if not shutil.which("apt-get"):
             self.die("apt-get not found", "install python3-venv, curl, openssl and ca-certificates by hand, then rerun")
+        if self.client_mode == "cabby":
+            self.need_client()
+            self.ok(f"TAXII client: misp-cabby {self.client_ok} in {self.env_dir}")
 
         listeners = output_of("ss", "-Hltnp", f"sport = :{cfg.LISTEN_PORT}")
         if listeners:
@@ -3276,37 +3279,6 @@ class Installation:
             os.chmod(key, 0o640)
         if not succeeds("runuser", "-u", user, "--", "test", "-r", key):
             self.die(f"user {user} cannot read {key}", f"fix with: chgrp {user} {key} && chmod 0640 {key}")
-
-    def install_client(self):
-        cfg = self.cfg
-        python, pip = f"{cfg.CLIENT_VENV}/bin/python", f"{cfg.CLIENT_VENV}/bin/pip"
-        self.step("TAXII client")
-        if cfg.TAXII_CLIENT != "cabby":
-            self.info(f"TAXII_CLIENT={cfg.TAXII_CLIENT}: no TAXII client to install, curl does the requests")
-            return
-        system_python = self.python_version("python3")
-        if os.access(python, os.X_OK) and not succeeds(python, "-c", "import sys"):
-            self.warn(f"{cfg.CLIENT_VENV} is broken: recreating it")
-            self.safe_rm(cfg.CLIENT_VENV)
-        if not os.access(python, os.X_OK):
-            self.run(f"create virtualenv {cfg.CLIENT_VENV} (Python {system_python})",
-                     "python3", "-m", "venv", cfg.CLIENT_VENV)
-        self.run("upgrade pip", pip, "install", "--disable-pip-version-check", "-q", "-U", "pip")
-        self.info(f"pip install {cfg.CABBY_PACKAGE}")
-        if self.try_run(pip, "install", "--disable-pip-version-check", "-q", cfg.CABBY_PACKAGE):
-            self.err(f"cannot install {cfg.CABBY_PACKAGE}; end of the pip output:")
-            self.print_indented(last_lines(self.run_out, 15))
-            self.die("TAXII client not installed",
-                     f"misp-cabby 1.0.0 needs Python 3.11 or 3.12 (this system: {system_python})",
-                     f"to work without it, set TAXII_CLIENT=curl in {self.config_path}")
-        self.client_ok = ""
-        self.need_client()
-        self.ok(f"TAXII client misp-cabby {self.client_ok} in {cfg.CLIENT_VENV}")
-
-    def cmd_install_client(self, args):
-        self.lock()
-        self.install_packages()
-        self.install_client()
 
     def render_server_yml(self, secret):
         cfg = self.cfg
@@ -3490,7 +3462,6 @@ WantedBy=multi-user.target
         self.install_packages()
         self.create_user_and_dirs()
         self.install_venv(force)
-        self.install_client()
         self.install_tls()
         self.write_server_config()
         self.write_unit()
@@ -3782,9 +3753,9 @@ class Service:
         if self.client_mode == "curl":
             self.info(f"TAXII requests: curl (TAXII_CLIENT={cfg.TAXII_CLIENT})")
         elif self.client_installed():
-            self.info(f"TAXII client: misp-cabby {self.client_version()} in {cfg.CLIENT_VENV}")
+            self.info(f"TAXII client: misp-cabby {self.client_version()} in {self.env_dir}")
         else:
-            self.warn(f"TAXII client: not installed in {cfg.CLIENT_VENV} ('{me} install-client')")
+            self.warn(f"TAXII client: not installed in {self.env_dir} (run {self.setup_env})")
         if is_yes(cfg.TLS) and os.path.isfile(cfg.TLS_CERT):
             end = output_of("openssl", "x509", "-noout", "-enddate", "-in", cfg.TLS_CERT)
             self.info(f"TLS certificate {cfg.TLS_CERT}: {end.replace('notAfter=', 'valid until ')}")
@@ -3906,8 +3877,6 @@ class Service:
         self.step("remove files")
         self.safe_rm(cfg.INSTALL_DIR)
         self.info(f"kept: {cfg.CONF_DIR} (configuration, TLS), {cfg.DATA_DIR} (data), user {cfg.SERVICE_USER}")
-        if not cfg.CLIENT_VENV.startswith(cfg.INSTALL_DIR + "/"):
-            self.info(f"kept the TAXII client {cfg.CLIENT_VENV} (outside {cfg.INSTALL_DIR})")
         self.info(f"'{me} install' reinstalls with the same data; '{me} purge' removes everything")
 
     def purge(self, backup):
@@ -3932,10 +3901,7 @@ class Service:
         if os.path.exists("/tmp/auth.db") or os.path.exists("/tmp/data.db"):
             self.info("/tmp/auth.db and /tmp/data.db are OpenTAXII defaults from commands run without "
                       "OPENTAXII_CONFIG; delete them by hand if unused")
-        self.info(f"kept: the run logs in {cfg.LOG_DIR} and {self.config_path}")
-        if not cfg.CLIENT_VENV.startswith(cfg.INSTALL_DIR + "/") and os.path.isdir(cfg.CLIENT_VENV):
-            self.info(f"kept the TAXII client {cfg.CLIENT_VENV} (outside {cfg.INSTALL_DIR}): "
-                      "delete it by hand if unused")
+        self.info(f"kept: the run logs in {cfg.LOG_DIR}, {self.config_path} and the environment {self.env_dir}")
 
     def cmd_purge(self, args):
         self.purge(backup=not args.no_backup)
@@ -4029,12 +3995,12 @@ class Report:
         if os.access(f"{cfg.VENV}/bin/pip", os.X_OK):
             capture(f"{cfg.VENV}/bin/python", "--version")
             capture(f"{cfg.VENV}/bin/pip", "list", "--disable-pip-version-check")
-        section(f"TAXII client (TAXII_CLIENT={cfg.TAXII_CLIENT}, this run: {self.client_mode})")
-        if os.access(f"{cfg.CLIENT_VENV}/bin/pip", os.X_OK):
-            capture(f"{cfg.CLIENT_VENV}/bin/python", "--version")
-            capture(f"{cfg.CLIENT_VENV}/bin/pip", "list", "--disable-pip-version-check")
+        section(f"environment {self.env_dir} (TAXII_CLIENT={cfg.TAXII_CLIENT}, this run: {self.client_mode})")
+        if os.access(f"{self.env_dir}/bin/pip", os.X_OK):
+            capture(self.env_python, "--version")
+            capture(f"{self.env_dir}/bin/pip", "list", "--disable-pip-version-check")
         else:
-            add(f"no virtualenv in {cfg.CLIENT_VENV}")
+            add(f"no virtualenv in {self.env_dir}: run {self.setup_env}")
         section(cfg.UNIT_FILE)
         capture("cat", cfg.UNIT_FILE)
         section(cfg.SERVER_YML)
@@ -4094,6 +4060,9 @@ class Ctl(Output, Processes, Http, TaxiiRequests, Checks, Installation, Transfer
         self.prog = os.path.basename(self.invoked_as)
         self.script_path = os.path.realpath(__file__)
         self.script_dir = os.path.dirname(self.script_path)
+        self.env_dir = os.path.join(self.script_dir, ENV_NAME)
+        self.env_python = f"{self.env_dir}/bin/python"
+        self.setup_env = os.path.join(self.script_dir, SETUP_ENV)
         self.config_path = options.config or ""
         self.verbose = options.verbose
         self.debug = options.debug
@@ -4297,10 +4266,10 @@ MOVE_NOTES = (
     "instead.",
 )
 CLOSING_NOTES = (
-    "TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby). When it fails without an answer "
-    "from the server, the script repeats the request with curl and shows what curl sees (TLS or connection "
-    "error). curl handles the requests itself with --curl, TAXII_CLIENT=curl, and for http:// URLs, which "
-    "misp-cabby refuses.",
+    "TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby), which setup-env.sh installs in "
+    "venv/ next to the script. When it fails without an answer from the server, the script repeats the request "
+    "with curl and shows what curl sees (TLS or connection error). curl handles the requests itself with --curl, "
+    "TAXII_CLIENT=curl, and for http:// URLs, which misp-cabby refuses.",
     "Each run logs to LOG_DIR (default /var/log/opentaxii-ctl; latest.log is the last run). On failure the "
     "script prints the failed step and command.",
 )
@@ -4373,7 +4342,6 @@ def build_parser(prog):
                              "and collection from the config; rerun it after changing the config",
                   SECTION_INSTALL, root=True)
     sub.add_argument("--force", action="store_true", help="reinstall the OpenTAXII package")
-    command("install-client", "only the TAXII client (misp-cabby) in CLIENT_VENV", SECTION_INSTALL, root=True)
     command("setup", "only (re)create the account, API root and collection; stores LOCAL_PASSWORD on the server",
             SECTION_INSTALL, root=True)
     sub = command("collection-add", "add a local collection (defaults: LOCAL_COLLECTION_*)", SECTION_INSTALL,
@@ -4503,6 +4471,23 @@ def help_text(parser, prog):
     return "\n".join(lines) + "\n"
 
 
+def run_in_env(argv):
+    """Run the script again with ARGV and the Python of its environment
+    (ENV_NAME next to it, made by setup-env.sh), unless it already runs
+    there or there is none."""
+    env = os.path.join(os.path.dirname(os.path.realpath(__file__)), ENV_NAME)
+    python = f"{env}/bin/python"
+    if (os.environ.get("OPENTAXII_CTL_ENV") == env or os.path.realpath(sys.prefix) == os.path.realpath(env)
+            or not os.access(python, os.X_OK)):
+        return
+    # Marks the second run: a broken environment cannot make it start again.
+    os.environ["OPENTAXII_CTL_ENV"] = env
+    try:
+        os.execv(python, [python, sys.argv[0], *argv])
+    except OSError:
+        pass
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_client"]:
@@ -4511,6 +4496,7 @@ def main(argv=None):
     if argv[:1] == ["_server"]:
         server_main(argv[1:])
         return 0
+    run_in_env(argv)
     prog = os.path.basename(sys.argv[0])
     parser = build_parser(prog)
     options = parser.parse_args(argv)
