@@ -414,6 +414,20 @@ load_config() {
     for key in AUTH_SECRET LOCAL_PASSWORD REMOTE_TOKEN REMOTE_PASSWORD; do
         if [[ -n ${!key} ]]; then SECRETS+=("${!key}"); fi
     done
+    # The token signing secret too: report shows opentaxii.yml, and traces
+    # of earlier runs may hold it.
+    value=$(server_secret)
+    if [[ -n $value ]]; then SECRETS+=("$value"); fi
+}
+
+# The token signing secret in SERVER_YML; empty when it has none or cannot
+# be read.
+server_secret() {
+    local secret=""
+    if [[ -r $SERVER_YML ]]; then
+        secret=$(sed -nE 's/^[[:space:]]*secret:[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/p' "$SERVER_YML" | head -n 1)
+    fi
+    if [[ $secret != __AUTH_SECRET__ ]]; then printf '%s' "$secret"; fi
 }
 
 print_config() {
@@ -2624,9 +2638,9 @@ EOF
 write_server_config() {
     local secret=$AUTH_SECRET
     step "server configuration"
-    if [[ -z $secret && -f $SERVER_YML ]]; then
-        secret=$(sed -nE 's/^[[:space:]]*secret:[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/p' "$SERVER_YML" | head -n 1)
-        if [[ -n $secret && $secret != __AUTH_SECRET__ ]]; then
+    if [[ -z $secret ]]; then
+        secret=$(server_secret)
+        if [[ -n $secret ]]; then
             info "keeping the token signing secret of $SERVER_YML"
         fi
     fi
