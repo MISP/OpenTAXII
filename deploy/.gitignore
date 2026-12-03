@@ -1,3 +1,4 @@
 opentaxii-ctl.conf
 *.log
 *.trace
+venv/

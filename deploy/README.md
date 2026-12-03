@@ -1,38 +1,42 @@
 # opentaxii-ctl
 
-`opentaxii-ctl.sh` installs and runs OpenTAXII (TAXII 2.1) on a single Debian or Ubuntu machine with systemd, such as an LXC container or a VM. It can also copy objects between that server and a remote TAXII 2.1 server.
+`opentaxii-ctl.py` installs and runs OpenTAXII (TAXII 2.1) on a single Debian or Ubuntu machine with systemd, such as an LXC container or a VM. It can also copy objects between that server and a remote TAXII 2.1 server.
 
-Every setting comes from one configuration file.
+It needs Python 3.10 or later: the system `python3` of Debian 12 and Ubuntu 22.04 or later will do. `setup-env.sh` sets up its Python environment, `venv/` next to the script, with the TAXII client misp-cabby. Every setting comes from one configuration file.
 
 | File | Purpose |
 | --- | --- |
-| `opentaxii-ctl.sh` | The script. It writes the server configuration and the systemd unit itself. |
+| `opentaxii-ctl.py` | The script. It writes the server configuration and the systemd unit itself. |
+| `setup-env.sh` | Sets up the Python environment of both scripts, `venv/`, with misp-cabby. |
 | `opentaxii-ctl.conf.example` | Every setting with its default. Copy it to `opentaxii-ctl.conf`. |
+| `opentaxii-ctl.sh` | The previous Bash version, with the same commands, options and configuration file. |
 
 `opentaxii-ctl.conf` holds passwords and tokens in plain text. It's ignored by git. Keep it next to the script, readable by root only.
+
+The configuration file uses shell syntax: `KEY=value`, single or double quotes, `$NAME` for an earlier setting or an environment variable, `~` for a home directory (at the start of a value or after `:`), and `#` comments. The script reads it itself and refuses anything else, such as `$(…)` or an unquoted space.
 
 ## Quick start
 
 As root, from the directory holding the script:
 
 ```sh
+./setup-env.sh                 # python3 when missing, then venv/ with misp-cabby
 cp opentaxii-ctl.conf.example opentaxii-ctl.conf
 chmod 600 opentaxii-ctl.conf
 vi opentaxii-ctl.conf          # LOCAL_PASSWORD, REMOTE_URL, REMOTE_TOKEN, collection IDs
 
-./opentaxii-ctl.sh install     # packages, virtualenv, TLS, config, service, account, API root, collection
-./opentaxii-ctl.sh check       # local and remote: service, TLS, credentials, collection access
-./opentaxii-ctl.sh sync        # copy the remote collection into the local one
+./opentaxii-ctl.py install     # packages, virtualenv, TLS, config, service, account, API root, collection
+./opentaxii-ctl.py check       # local and remote: service, TLS, credentials, collection access
+./opentaxii-ctl.py sync        # copy the remote collection into the local one
 ```
 
-`./opentaxii-ctl.sh help` lists every command and option.
+`./opentaxii-ctl.py help` lists every command and option, and `./opentaxii-ctl.py COMMAND -h` the options of one command. The global options (`-c`, `-v`, `-d`, `-y`, `--curl`) go before or after the command.
 
 The script installs:
 
 | What | Where |
 | --- | --- |
 | Server virtualenv | `/opt/opentaxii/venv` |
-| TAXII client virtualenv (misp-cabby) | `/opt/opentaxii/client` |
 | Server configuration and TLS files | `/etc/opentaxii` |
 | SQLite databases | `/var/lib/opentaxii` |
 | systemd unit | `opentaxii.service` |
@@ -46,12 +50,24 @@ To change something, edit the config and run `install` again. It's idempotent: i
 
 | Area | Commands |
 | --- | --- |
-| Install | `install`, `install-client`, `setup`, `collection-add` |
+| Install | `install`, `setup`, `collection-add` |
 | Inspect | `check [local\|remote]`, `status`, `collections`, `config`, `logs [-f]` |
 | Move objects | `sync`, `copy SRC DST`, `pull SRC [FILE]`, `push DST FILE` |
 | Service | `start`, `stop`, `restart`, `backup` |
 | Remove | `uninstall` (keeps config and data), `reinstall [--purge]`, `purge` (backs up, then deletes everything) |
 | Support | `report` |
+
+## Python environment
+
+`./setup-env.sh` sets up `venv/`, next to the script:
+
+1. As root, it installs `python3` and `python3-venv` with apt-get when they're missing, as on a minimal Debian image. Without root, they must already be there.
+2. It creates the virtualenv. It recreates it with `--force`, when it's broken, or when it was made with another Python version.
+3. It installs misp-cabby. `--package SPEC` installs another version, file or URL, and `--no-client` skips it.
+
+When `venv/` exists, `opentaxii-ctl.py` restarts itself with its Python, and `opentaxii-ctl.sh` runs its Python helpers with it. Both make their TAXII requests with its misp-cabby. Without it, they run with the system `python3` and only make requests with curl.
+
+`uninstall` and `purge` leave `venv/` in place. Run `setup-env.sh` again after a Python upgrade.
 
 ## How TAXII requests are made
 
@@ -61,10 +77,10 @@ When a client request fails, the script shows, in this order:
 
 1. the client's exception;
 2. what the server answered (HTTP status, `Content-Type`, error message);
-3. the same request repeated with curl, which gives the HTTP code or the exact connection or TLS error (`(7) Couldn't connect`, `(60) SSL certificate problem`…);
+3. when the server didn't answer at all, the same request repeated with curl, which gives the exact connection or TLS error (`(7) Couldn't connect`, `(60) SSL certificate problem`…);
 4. a hint.
 
-For a failed POST, curl sends a GET of the collection instead, so objects aren't sent twice.
+curl doesn't repeat a request the server answered (the HTTP status already says what went wrong), nor one that got no answer within `HTTP_TIMEOUT`: it would only wait as long again. For a failed POST, curl sends a GET of the collection instead, so objects aren't sent twice.
 
 curl makes the requests itself:
 
@@ -72,7 +88,7 @@ curl makes the requests itself:
 - for `http://` URLs, which misp-cabby refuses;
 - for `/management/health`, which isn't a TAXII resource.
 
-misp-cabby 1.0.0 needs Python 3.11 or 3.12. On other versions, use `TAXII_CLIENT=curl`. To reuse an existing misp-cabby virtualenv, point `CLIENT_VENV` at it.
+misp-cabby 1.0.0 needs Python 3.11 or 3.12. On other versions, run `./setup-env.sh --no-client` and set `TAXII_CLIENT=curl`.
 
 When `LOCAL_COLLECTION_ID` is set, `install` and `setup` create the collection with that exact ID. The URL then stays the same after a purge and reinstall, so MISP and other clients don't need reconfiguring. OpenTAXII's own CLI can only create collections with random IDs.
 
@@ -120,16 +136,16 @@ The terminal shows each step and its result. Every run also writes a log file:
 
 - **Location:** `LOG_DIR`, `/var/log/opentaxii-ctl` by default. `latest.log` points at the most recent run.
 - **Contents:** the effective configuration (secrets masked), every command run with its output and exit code, and every HTTP request (`cabby:` or `curl:`) with its status, timing and size.
-- **On failure:** the script prints the step that failed, the function and line, the command and its exit code. For a failed TAXII request, it also prints the client error and what curl sees for the same request. When it recognises the cause, it adds a `HINT` line. Recognised causes include a wrong password, an HTTP/HTTPS mismatch, a certificate problem, a wrong collection ID, the server being down, a non-TAXII answer, and an invalid STIX object.
+- **On failure:** the script prints the step that failed, the function and line, the command and its exit code. For a failed TAXII request, it also prints the client error, the server's answer, or what curl sees for the same request when there was none. When it recognises the cause, it adds a `HINT` line. Recognised causes include a wrong password, an HTTP/HTTPS mismatch, a certificate problem, a wrong collection ID, the server being down, a remote proxy giving up on a slow page, a non-TAXII answer, and an invalid STIX object.
 
 For more detail:
 
 | Option | Effect |
 | --- | --- |
 | `-v` | Also shows the output of `apt`, `pip`, `systemctl` and the HTTP details in the terminal. |
-| `-d` | Writes a shell trace (timestamps, line numbers) to `<run log>.trace`, and logs HTTP response headers and bodies. |
+| `-d` | Writes every call of a script function, with its arguments and a timestamp, to `<run log>.trace`, and logs HTTP response headers and bodies. |
 
-To get help, run `./opentaxii-ctl.sh report` and send the file it prints. The report bundles:
+To get help, run `./opentaxii-ctl.py report` and send the file it prints. The report bundles:
 
 - system information;
 - the configuration;
@@ -138,7 +154,7 @@ To get help, run `./opentaxii-ctl.sh report` and send the file it prints. The re
 - a fresh `check`;
 - the last runs' logs and traces.
 
-Values of `LOCAL_PASSWORD`, `REMOTE_TOKEN`, `REMOTE_PASSWORD` and the token signing secret are replaced by `***`, as are `Authorization` headers and passwords in URLs (database and proxy URLs included). The trace files themselves stay unredacted on the machine (mode 0600).
+Values of `LOCAL_PASSWORD`, `REMOTE_TOKEN`, `REMOTE_PASSWORD` and the token signing secret are replaced by `***`, as are `Authorization` headers and passwords in URLs (database and proxy URLs included). `opentaxii-ctl.py` redacts its trace files the same way when it writes them. Those of `opentaxii-ctl.sh` stay unredacted on the machine (mode 0600).
 
 ## Exposing the server later
 
@@ -149,9 +165,20 @@ Values of `LOCAL_PASSWORD`, `REMOTE_TOKEN`, `REMOTE_PASSWORD` and the token sign
    - a timeout of at least `TIMEOUT`.
 3. With `TLS=yes`, the proxy talks HTTPS to a self-signed certificate. Give the proxy `/etc/opentaxii/tls/cert.pem` as the CA, or set `TLS=no` if the network between proxy and server is trusted.
 
-## Adding a command
+## Changing the script
 
-1. Write a `cmd_NAME` function in `opentaxii-ctl.sh`. Dashes in the command name become underscores.
-2. Add a line to `usage()`.
+`opentaxii-ctl.py` is a single file. Besides the commands, it runs as two helpers, which it starts itself:
 
-The helpers handle logging (`step`, `info`, `ok`, `warn`, `die`), running external commands (`run`) and TAXII requests (`fetch` and `fetch_fail` for one resource through the client or curl, `resolve_collection`).
+- `_client`: TAXII requests through misp-cabby, with the Python of `venv/`. It reports its progress to the script as JSON lines.
+- `_server`: account, API root and collection changes through OpenTAXII, with the Python of the server virtualenv, as the service user. Its source goes through standard input, because the service user may not be able to read the script.
+
+The whole file runs under those interpreters too. Keep it compatible with Python 3.10, and import anything beyond the standard library inside the helper that needs it.
+
+To add a command:
+
+1. Write a `cmd_NAME(self, args)` method of the `Ctl` class, in the part it belongs to. Dashes in the command name become underscores.
+2. Add its parser to `build_parser()`, with its section of `help` and `root=True` if it needs root. `help` is written from the parsers.
+
+`Ctl` is made of one class per area: `Output` (logging: `step`, `info`, `ok`, `warn`, `die`), `Processes` (external commands: `run`), `Http` (curl), `TaxiiRequests` (`fetch` and `fetch_fail` for one resource through the client or curl, `resolve_collection`), `Checks`, `Installation`, `Transfers`, `Service` and `Report`. `LocalSide` and `RemoteSide` hold what differs between the two sides.
+
+`sync`, `copy`, `pull` and `push` describe the transfer as a `TransferJob`, which `run_transfer()` runs the same way with misp-cabby (in the `_client` helper) and with curl (in the script). Each transport only provides a collection endpoint: `CabbyCollection` and `CurlCollection`.
