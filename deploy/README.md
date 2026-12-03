@@ -2,11 +2,12 @@
 
 `opentaxii-ctl.py` installs and runs OpenTAXII (TAXII 2.1) on a single Debian or Ubuntu machine with systemd, such as an LXC container or a VM. It can also copy objects between that server and a remote TAXII 2.1 server.
 
-It needs Python 3.10 or later and nothing beyond the standard library: the system `python3` of Debian 12 and Ubuntu 22.04 or later will do. Every setting comes from one configuration file.
+It needs Python 3.10 or later: the system `python3` of Debian 12 and Ubuntu 22.04 or later will do. `setup-env.sh` sets up its Python environment, `venv/` next to the script, with the TAXII client misp-cabby. Every setting comes from one configuration file.
 
 | File | Purpose |
 | --- | --- |
 | `opentaxii-ctl.py` | The script. It writes the server configuration and the systemd unit itself. |
+| `setup-env.sh` | Sets up the Python environment of both scripts, `venv/`, with misp-cabby. |
 | `opentaxii-ctl.conf.example` | Every setting with its default. Copy it to `opentaxii-ctl.conf`. |
 | `opentaxii-ctl.sh` | The previous Bash version, with the same commands, options and configuration file. |
 
@@ -19,6 +20,7 @@ The configuration file uses shell syntax: `KEY=value`, single or double quotes, 
 As root, from the directory holding the script:
 
 ```sh
+./setup-env.sh                 # python3 when missing, then venv/ with misp-cabby
 cp opentaxii-ctl.conf.example opentaxii-ctl.conf
 chmod 600 opentaxii-ctl.conf
 vi opentaxii-ctl.conf          # LOCAL_PASSWORD, REMOTE_URL, REMOTE_TOKEN, collection IDs
@@ -35,7 +37,6 @@ The script installs:
 | What | Where |
 | --- | --- |
 | Server virtualenv | `/opt/opentaxii/venv` |
-| TAXII client virtualenv (misp-cabby) | `/opt/opentaxii/client` |
 | Server configuration and TLS files | `/etc/opentaxii` |
 | SQLite databases | `/var/lib/opentaxii` |
 | systemd unit | `opentaxii.service` |
@@ -49,12 +50,24 @@ To change something, edit the config and run `install` again. It's idempotent: i
 
 | Area | Commands |
 | --- | --- |
-| Install | `install`, `install-client`, `setup`, `collection-add` |
+| Install | `install`, `setup`, `collection-add` |
 | Inspect | `check [local\|remote]`, `status`, `collections`, `config`, `logs [-f]` |
 | Move objects | `sync`, `copy SRC DST`, `pull SRC [FILE]`, `push DST FILE` |
 | Service | `start`, `stop`, `restart`, `backup` |
 | Remove | `uninstall` (keeps config and data), `reinstall [--purge]`, `purge` (backs up, then deletes everything) |
 | Support | `report` |
+
+## Python environment
+
+`./setup-env.sh` sets up `venv/`, next to the script:
+
+1. As root, it installs `python3` and `python3-venv` with apt-get when they're missing, as on a minimal Debian image. Without root, they must already be there.
+2. It creates the virtualenv. It recreates it with `--force`, when it's broken, or when it was made with another Python version.
+3. It installs misp-cabby. `--package SPEC` installs another version, file or URL, and `--no-client` skips it.
+
+When `venv/` exists, `opentaxii-ctl.py` restarts itself with its Python, and `opentaxii-ctl.sh` runs its Python helpers with it. Both make their TAXII requests with its misp-cabby. Without it, they run with the system `python3` and only make requests with curl.
+
+`uninstall` and `purge` leave `venv/` in place. Run `setup-env.sh` again after a Python upgrade.
 
 ## How TAXII requests are made
 
@@ -75,7 +88,7 @@ curl makes the requests itself:
 - for `http://` URLs, which misp-cabby refuses;
 - for `/management/health`, which isn't a TAXII resource.
 
-misp-cabby 1.0.0 needs Python 3.11 or 3.12. On other versions, use `TAXII_CLIENT=curl`. To reuse an existing misp-cabby virtualenv, point `CLIENT_VENV` at it.
+misp-cabby 1.0.0 needs Python 3.11 or 3.12. On other versions, run `./setup-env.sh --no-client` and set `TAXII_CLIENT=curl`.
 
 When `LOCAL_COLLECTION_ID` is set, `install` and `setup` create the collection with that exact ID. The URL then stays the same after a purge and reinstall, so MISP and other clients don't need reconfiguring. OpenTAXII's own CLI can only create collections with random IDs.
 
@@ -156,7 +169,7 @@ Values of `LOCAL_PASSWORD`, `REMOTE_TOKEN`, `REMOTE_PASSWORD` and the token sign
 
 `opentaxii-ctl.py` is a single file. Besides the commands, it runs as two helpers, which it starts itself:
 
-- `_client`: TAXII requests through misp-cabby, with the Python of `CLIENT_VENV`. It reports its progress to the script as JSON lines.
+- `_client`: TAXII requests through misp-cabby, with the Python of `venv/`. It reports its progress to the script as JSON lines.
 - `_server`: account, API root and collection changes through OpenTAXII, with the Python of the server virtualenv, as the service user. Its source goes through standard input, because the service user may not be able to read the script.
 
 The whole file runs under those interpreters too. Keep it compatible with Python 3.10, and import anything beyond the standard library inside the helper that needs it.
