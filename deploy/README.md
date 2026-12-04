@@ -96,7 +96,7 @@ For paging, interrupted transfers and rejected objects:
 
 - `sync`, `copy` and `pull` read the source page by page and log each page's `next` token.
 - If a run stops, for example after Ctrl-C or an error, the script prints the command to resume from the page that failed. Pushing the same objects twice is harmless.
-- When a page gets no answer within `HTTP_TIMEOUT`, or HTTP 504 from a proxy, the script waits 30 seconds and asks for the same page again, up to 3 times. Such timeouts come and go: a request the server lost, or a kept-alive connection a firewall dropped, so the TAXII client also opens new connections first.
+- When a page gets no answer within `HTTP_TIMEOUT`, or HTTP 502, 503 or 504 from a proxy, the script asks for the same page again after 30 seconds, then 1, 2, 4 and 8 minutes: about 15 minutes in all, time for the server to restart. These failures come and go: a request the server lost or failed, a server restarting, or a kept-alive connection a firewall dropped, so the TAXII client also opens new connections first.
 - OpenTAXII rejects a whole page when a single object is invalid. In that case the script retries the page one object at a time. Refused objects go to `<run log>-rejected.jsonl`, the transfer continues, and the exit code is 1. To stop at the first rejected page instead, use `--strict`.
 
 ## Incremental sync

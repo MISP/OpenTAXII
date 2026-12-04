@@ -549,9 +549,7 @@ class PullOptions:
         --limit. Raises UsageError."""
         options = cls(
             limit=page_limit if args.limit is None else args.limit,
-            # A token copied from a request URL is percent-encoded (= as %3D):
-            # decode it, or the request would encode it a second time.
-            next=urllib.parse.unquote(args.next or ""),
+            next=decode_token(args.next or ""),
             match=list(args.match),
             strict=args.strict,
             full=getattr(args, "full", False),
@@ -652,16 +650,29 @@ class TransferJob:
         return cls(**data)
 
 
-# A page with no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, is asked
-# for again (same 'next' token, same limit) after PAGE_RETRY_PAUSE seconds, up
-# to PAGE_RETRIES times. Such timeouts come and go: a request the server lost,
-# or a kept-alive connection a firewall dropped.
-PAGE_RETRIES = 3
-PAGE_RETRY_PAUSE = 30
+# A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
+# proxy, is asked for again (same 'next' token, same limit) after each pause of
+# PAGE_RETRY_PAUSES (seconds): about 15 minutes in all, time for the server to
+# restart. These failures come and go: a request the server lost or failed, a
+# server restarting, or a kept-alive connection a firewall dropped.
+PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
+PAGE_RETRY_PAUSES = (30, 60, 120, 240, 480)
 
 
 def page_retry_warning(number, source, why, retry):
-    return f"page {number}: {why} from {source}: asking again in {PAGE_RETRY_PAUSE}s ({retry}/{PAGE_RETRIES})"
+    """RETRY: 1 for the first time the page is asked for again."""
+    return (f"page {number}: {why} from {source}: asking again in {PAGE_RETRY_PAUSES[retry - 1]}s "
+            f"({retry}/{len(PAGE_RETRY_PAUSES)})")
+
+
+def decode_token(token):
+    """TOKEN without percent-encoding. A token copied from a request URL has
+    = as %3D, or as %253D when that URL already held an encoded token: the
+    request would encode it once more. OpenTAXII and OpenCTI send base64
+    tokens, which never hold %."""
+    while (decoded := urllib.parse.unquote(token)) != token:
+        token = decoded
+    return token
 
 
 def resume_next(token):
@@ -962,13 +973,13 @@ class ClientHelper:
         self.events.detail(f"cabby: {request.method} {url} -> HTTP {response.status_code} "
                            f"in {secs(response.elapsed.total_seconds())} ({human_size(self.last['size'])})")
 
-    def timed_out(self, exc):
-        """How EXC says the server did not answer in time (PAGE_RETRIES), or ""."""
+    def retry_reason(self, exc):
+        """What makes EXC a failure worth asking again for (PAGE_RETRY_PAUSES), or ""."""
         if isinstance(exc, self.read_timeout):
             return f"no answer within {self.config['timeout']}s"
         response = getattr(exc, "response", None)
-        if isinstance(exc, self.http_error) and response is not None and response.status_code == 504:
-            return "HTTP 504 (gateway timeout)"
+        if isinstance(exc, self.http_error) and response is not None and response.status_code in PROXY_ERRORS:
+            return f"HTTP {response.status_code} ({PROXY_ERRORS[response.status_code]})"
         return ""
 
     def drop_connections(self):
@@ -1095,12 +1106,12 @@ class CabbyCollection:
             except StopIteration:
                 return
             except self.helper.failures as exc:
-                why = self.helper.timed_out(exc)
+                why = self.helper.retry_reason(exc)
                 # Without a 'next' token, only the first page can be asked for again.
-                if why and retries < PAGE_RETRIES and (token or not number):
+                if why and retries < len(PAGE_RETRY_PAUSES) and (token or not number):
                     retries += 1
                     report.warn(page_retry_warning(number + 1, self.name, why, retries))
-                    time.sleep(PAGE_RETRY_PAUSE)
+                    time.sleep(PAGE_RETRY_PAUSES[retries - 1])
                     # On new connections: the timeout may come from a dead kept-alive one.
                     self.helper.drop_connections()
                     pages = self.object_pages(options, token)
@@ -2098,10 +2109,10 @@ class CurlCollection:
         self.name = side.name
         self.url = f"{side.collection_url}objects/"
 
-    def timed_out(self, result):
-        """How RESULT says the server did not answer in time (PAGE_RETRIES), or ""."""
-        if result.code == 504:
-            return "HTTP 504 (gateway timeout)"
+    def retry_reason(self, result):
+        """What makes RESULT a failure worth asking again for (PAGE_RETRY_PAUSES), or ""."""
+        if result.code in PROXY_ERRORS:
+            return f"HTTP {result.code} ({PROXY_ERRORS[result.code]})"
         if not result.answered and "Operation timed out" in result.error:
             return f"no answer within {self.ctl.cfg.HTTP_TIMEOUT}s"
         return ""
@@ -2113,11 +2124,11 @@ class CurlCollection:
         while True:
             result = ctl.http(side, "GET", self.url, query=options.query(token))
             if result.code != 200:
-                why = self.timed_out(result)
-                if why and retries < PAGE_RETRIES:
+                why = self.retry_reason(result)
+                if why and retries < len(PAGE_RETRY_PAUSES):
                     retries += 1
                     report.warn(page_retry_warning(number + 1, self.name, why, retries))
-                    time.sleep(PAGE_RETRY_PAUSE)
+                    time.sleep(PAGE_RETRY_PAUSES[retries - 1])
                     continue
                 ctl.http_fail(side, f"page {number + 1}: pull from {side}")
                 raise SystemExit(1)
@@ -4326,8 +4337,8 @@ MOVE_NOTES = (
     "When a server refuses a page because of invalid objects, sync, copy and push retry that page object by "
     "object, keep the refused objects in a -rejected.jsonl file next to the run log, and go on. --strict stops "
     "instead.",
-    "When a page gets no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, sync, copy and pull ask for it "
-    "again after 30 seconds, up to 3 times.",
+    "When a page gets no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a proxy, sync, copy and pull "
+    "ask for it again after 30 seconds, then 1, 2, 4 and 8 minutes.",
 )
 CLOSING_NOTES = (
     "TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby), which setup-env.sh installs in "

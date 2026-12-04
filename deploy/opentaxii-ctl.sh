@@ -18,12 +18,12 @@ set -Eeuo pipefail
 
 readonly CTL_VERSION=0.1.0
 readonly TAXII_MT='application/taxii+json;version=2.1'
-# A page with no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, is asked
-# for again (same 'next' token, same limit) after PAGE_RETRY_PAUSE seconds, up
-# to PAGE_RETRIES times. Such timeouts come and go: a request the server lost,
-# or a kept-alive connection a firewall dropped.
-readonly PAGE_RETRIES=3
-readonly PAGE_RETRY_PAUSE=30
+# A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
+# proxy, is asked for again (same 'next' token, same limit) after each pause of
+# PAGE_RETRY_PAUSES (seconds): about 15 minutes in all, time for the server to
+# restart. These failures come and go: a request the server lost or failed, a
+# server restarting, or a kept-alive connection a firewall dropped.
+readonly PAGE_RETRY_PAUSES=(30 60 120 240 480)
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SCRIPT_PATH
 readonly SCRIPT_DIR=${SCRIPT_PATH%/*}
@@ -1094,9 +1094,9 @@ CONFIG = {}
 EVENTS = False
 LAST = {}
 SESSIONS = []
-# See PAGE_RETRIES in the script.
-PAGE_RETRIES = 3
-PAGE_RETRY_PAUSE = 30
+# See PAGE_RETRY_PAUSES in the script.
+PAGE_RETRY_PAUSES = (30, 60, 120, 240, 480)
+PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
 # Characters of match[id] values per manifest request: gunicorn refuses
 # request lines over 4094 bytes.
 PRECHECK_URL_BUDGET = 3000
@@ -1366,13 +1366,13 @@ class Target:
         emit("WARN", f"{label}: {self.side} accepted {accepted}, refused {refused} (saved to {self.rejects})")
 
 
-def timed_out(exc):
-    """How EXC says the server did not answer in time (PAGE_RETRIES), or ""."""
+def retry_reason(exc):
+    """What makes EXC a failure worth asking again for (PAGE_RETRY_PAUSES), or ""."""
     if isinstance(exc, requests.ReadTimeout):
         return f"no answer within {CONFIG['timeout']}s"
     response = getattr(exc, "response", None)
-    if isinstance(exc, requests.HTTPError) and response is not None and response.status_code == 504:
-        return "HTTP 504 (gateway timeout)"
+    if isinstance(exc, requests.HTTPError) and response is not None and response.status_code in PROXY_ERRORS:
+        return f"HTTP {response.status_code} ({PROXY_ERRORS[response.status_code]})"
     return ""
 
 
@@ -1405,13 +1405,14 @@ def pull(args, target, out, stats):
             complete = True
             break
         except FAILURES as exc:
-            why = timed_out(exc)
+            why = retry_reason(exc)
             # Without a 'next' token, only the first page can be asked for again.
-            if why and retries < PAGE_RETRIES and (token or not number):
+            if why and retries < len(PAGE_RETRY_PAUSES) and (token or not number):
+                pause = PAGE_RETRY_PAUSES[retries]
                 retries += 1
-                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again in {PAGE_RETRY_PAUSE}s "
-                             f"({retries}/{PAGE_RETRIES})")
-                time.sleep(PAGE_RETRY_PAUSE)
+                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again in {pause}s "
+                             f"({retries}/{len(PAGE_RETRY_PAUSES)})")
+                time.sleep(pause)
                 # On new connections: the timeout may come from a dead kept-alive one.
                 for session in SESSIONS:
                     session.close()
@@ -2906,6 +2907,7 @@ TOTAL_PRESENT=0
 # parse_pull_options ARGS...: sets PULL_* and leaves the rest in REST.
 # COPY_OPTION: the last option given that only sync and copy take.
 parse_pull_options() {
+    local decoded
     REST=()
     PULL_LIMIT=$PAGE_LIMIT
     while (( $# )); do
@@ -2934,11 +2936,14 @@ parse_pull_options() {
             || usage_error "--added-after needs a timestamp such as 2026-01-31T00:00:00Z"
     fi
     if (( PULL_FULL )) && [[ -n $PULL_ADDED_AFTER ]]; then usage_error "--full and --added-after exclude each other"; fi
-    # A token copied from a request URL is percent-encoded (= as %3D): decode
-    # it, or the request would encode it a second time.
-    if [[ $PULL_NEXT =~ %[0-9A-Fa-f]{2} ]]; then
-        PULL_NEXT=$("$PYTHON" -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$PULL_NEXT")
-    fi
+    # A token copied from a request URL has = as %3D, or as %253D when that
+    # URL already held an encoded token: the request would encode it once more.
+    # OpenTAXII and OpenCTI send base64 tokens, which never hold %.
+    while [[ $PULL_NEXT =~ %[0-9A-Fa-f]{2} ]]; do
+        decoded=$("$PYTHON" -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$PULL_NEXT")
+        if [[ $decoded == "$PULL_NEXT" ]]; then break; fi
+        PULL_NEXT=$decoded
+    done
 }
 
 # client_pull_args: copy/pull options for client.py, in CLIENT_ARGS.
@@ -3075,7 +3080,7 @@ check_side_name() {
 pull_pages() {
     local src=$1 resume=$2
     shift 2
-    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why
+    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why pause
     local count more types new_next m summary stamp
     while :; do
         page=$((page + 1))
@@ -3087,16 +3092,20 @@ pull_pages() {
         if [[ -n $next ]]; then QUERY+=("next=$next"); fi
         http "$src" GET "$url"
         if [[ $HTTP_CODE != 200 ]]; then
-            why=""
-            if [[ $HTTP_CODE == 504 ]]; then
-                why="HTTP 504 (gateway timeout)"
-            elif [[ $HTTP_ERR == *"Operation timed out"* ]]; then
+            case $HTTP_CODE in
+                502) why="HTTP 502 (bad gateway)" ;;
+                503) why="HTTP 503 (service unavailable)" ;;
+                504) why="HTTP 504 (gateway timeout)" ;;
+                *) why="" ;;
+            esac
+            if [[ $HTTP_ERR == *"Operation timed out"* ]]; then
                 why="no answer within ${HTTP_TIMEOUT}s"
             fi
-            if [[ -n $why ]] && (( retries < PAGE_RETRIES )); then
+            if [[ -n $why ]] && (( retries < ${#PAGE_RETRY_PAUSES[@]} )); then
+                pause=${PAGE_RETRY_PAUSES[retries]}
                 retries=$((retries + 1))
-                warn "page $page: $why from $src: asking again in ${PAGE_RETRY_PAUSE}s ($retries/$PAGE_RETRIES)"
-                sleep "$PAGE_RETRY_PAUSE"
+                warn "page $page: $why from $src: asking again in ${pause}s ($retries/${#PAGE_RETRY_PAUSES[@]})"
+                sleep "$pause"
                 page=$((page - 1))
                 continue
             fi
@@ -3862,8 +3871,9 @@ Move objects (SRC and DST are local or remote):
   When a server refuses a page because of invalid objects, sync, copy and
   push retry that page object by object, keep the refused objects in a
   -rejected.jsonl file next to the run log, and go on. --strict stops instead.
-  When a page gets no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy,
-  sync, copy and pull ask for it again after 30 seconds, up to 3 times.
+  When a page gets no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504
+  from a proxy, sync, copy and pull ask for it again after 30 seconds, then 1,
+  2, 4 and 8 minutes.
 
 Service and removal:
   start | stop | restart
