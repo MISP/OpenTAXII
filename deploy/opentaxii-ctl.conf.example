@@ -1,0 +1,131 @@
+# opentaxii-ctl configuration.
+#
+# Copy to opentaxii-ctl.conf next to opentaxii-ctl.sh (or pass -c FILE) and
+# edit. Shell syntax: KEY=value, no spaces around '='. Quote values that hold
+# spaces or $ ` " \ with single quotes: LOCAL_PASSWORD='p@ss $word'.
+# Settings left out keep the default shown here, except four placeholders to
+# replace: DOMAIN (default localhost), LOCAL_PASSWORD, REMOTE_URL and
+# REMOTE_TOKEN (default empty).
+#
+# "opentaxii-ctl.sh config" prints the values the script uses.
+
+# ---------------------------------------------------------------------------
+# Installation
+# ---------------------------------------------------------------------------
+
+OPENTAXII_VERSION=1.0.0
+# Package to install. Empty: the wheel of the OPENTAXII_VERSION GitHub release.
+# A .whl file name is looked up next to the script (for machines without
+# access to GitHub; pip still needs PyPI for the dependencies).
+OPENTAXII_PACKAGE=
+GUNICORN_PACKAGE="gunicorn>=23.0.0"   # 22.x has a request smuggling CVE
+# More pip packages, space separated.
+EXTRA_PIP_PACKAGES=
+
+# TAXII requests: cabby (misp-cabby, TAXII 2.1 client; curl explains its
+# failures) or curl. misp-cabby only speaks HTTPS: curl handles http:// URLs.
+# setup-env.sh installs misp-cabby in venv/ next to the script.
+TAXII_CLIENT=cabby
+
+INSTALL_DIR=/opt/opentaxii      # virtualenv in $INSTALL_DIR/venv
+CONF_DIR=/etc/opentaxii         # opentaxii.yml and tls/
+DATA_DIR=/var/lib/opentaxii     # SQLite databases
+SERVICE_NAME=opentaxii
+SERVICE_USER=opentaxii
+
+# Public name of the server: certificate and opentaxii.yml. Default: localhost.
+DOMAIN=taxii.example.org
+
+# 127.0.0.1: reachable from this machine only. 0.0.0.0 for a reverse proxy.
+LISTEN_ADDRESS=127.0.0.1
+LISTEN_PORT=9000
+WORKERS=2
+TIMEOUT=300                     # seconds per request (gunicorn)
+MAX_CONTENT_LENGTH=209715200    # bytes, biggest accepted POST (keep the proxy in line)
+
+# TLS on gunicorn. With yes and no certificate at TLS_CERT/TLS_KEY, install
+# creates a self-signed one for DOMAIN, localhost and 127.0.0.1.
+TLS=yes
+TLS_CERT=                       # default $CONF_DIR/tls/cert.pem
+TLS_KEY=                        # default $CONF_DIR/tls/key.pem
+TLS_DAYS=825
+
+# Token signing secret. Empty: generated on first install, then kept.
+AUTH_SECRET=
+TOKEN_TTL=3600
+
+# Databases. Empty: SQLite files in DATA_DIR. MariaDB example (PyMySQL is
+# installed automatically): mysql+pymysql://opentaxii:PASSWORD@localhost/opentaxii
+AUTH_DB_URL=
+DATA_DB_URL=
+
+SERVER_TITLE="TAXII2 Server"
+PUBLIC_DISCOVERY=yes
+
+# ---------------------------------------------------------------------------
+# Local server content (created by install and setup)
+# ---------------------------------------------------------------------------
+
+# URL the script uses to reach the server. Empty: built from TLS,
+# LISTEN_ADDRESS and LISTEN_PORT, e.g. https://127.0.0.1:9000
+LOCAL_URL=
+
+# Admin account. setup stores this password on the server.
+LOCAL_USER=admin
+LOCAL_PASSWORD=change-me
+
+# API root. Empty ID: install creates a default API root with a random ID,
+# and the script then uses the server's default API root.
+LOCAL_ROOT_ID=
+LOCAL_ROOT_TITLE="Default"
+LOCAL_ROOT_DESCRIPTION=""
+LOCAL_ROOT_PUBLIC=no
+
+# Collection used by sync, copy, pull and push on the local side.
+# - ID set: install creates the collection with this ID if it is missing.
+# - only TITLE set: install creates it if no collection has this title; the
+#   script finds the ID by title.
+# - both empty: no collection; add one with "opentaxii-ctl.sh collection-add".
+LOCAL_COLLECTION_ID=
+LOCAL_COLLECTION_TITLE="Feed"
+LOCAL_COLLECTION_DESCRIPTION=""
+LOCAL_COLLECTION_ALIAS=
+LOCAL_COLLECTION_PUBLIC=no
+LOCAL_COLLECTION_PUBLIC_WRITE=no
+
+# ---------------------------------------------------------------------------
+# Remote TAXII 2.1 server
+# ---------------------------------------------------------------------------
+
+# API root URL, e.g. https://opencti.example.org/taxii2/root/
+REMOTE_URL=https://taxii.example.org/taxii2/root/
+REMOTE_COLLECTION_ID=
+REMOTE_COLLECTION_TITLE=        # used to find the ID when REMOTE_COLLECTION_ID is empty
+
+# bearer (API token, OpenCTI: profile > API access), basic, or none.
+REMOTE_AUTH=bearer
+REMOTE_TOKEN=change-me
+REMOTE_USER=
+REMOTE_PASSWORD=
+REMOTE_CA=                      # CA file for a private CA; empty: system CAs
+REMOTE_INSECURE=no              # yes skips TLS verification: tests only
+
+# ---------------------------------------------------------------------------
+# Transfers and the script itself
+# ---------------------------------------------------------------------------
+
+PAGE_LIMIT=                     # objects per page when reading; empty: server default
+PUSH_BATCH=500                  # objects per request for "push FILE"
+# Seconds per HTTP request. A page with no answer in time, or HTTP 502, 503
+# or 504, is asked for again after 30 seconds, then 1, 2, 4 and 8 minutes.
+HTTP_TIMEOUT=300
+# yes: sync and copy leave out the objects the destination refused in an
+# earlier run (same id and version) instead of sending them again.
+# --skip-refused and --retry-refused override it for one run.
+SKIP_REFUSED=no
+# sync and copy watermarks (where the next incremental run starts) and the
+# objects each destination refused. purge deletes it.
+STATE_DIR=/var/lib/opentaxii-ctl
+LOG_DIR=/var/log/opentaxii-ctl
+LOG_KEEP=50                     # run logs kept
+BACKUP_DIR=/root
