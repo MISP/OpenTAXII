@@ -588,11 +588,13 @@ class PullOptions:
             filters.setdefault(field, []).append(value)
         return filters
 
-    def query(self, token):
-        """NAME=VALUE parameters of the request for the page after TOKEN."""
+    def query(self, token, limit=None):
+        """NAME=VALUE parameters of the request for the page after TOKEN, with
+        LIMIT objects instead of --limit when given (a page retry)."""
         query = []
-        if self.limit:
-            query.append(f"limit={self.limit}")
+        limit = limit or self.limit
+        if limit:
+            query.append(f"limit={limit}")
         if self.added_after:
             query.append(f"added_after={self.added_after}")
         for match in self.match:
@@ -651,17 +653,31 @@ class TransferJob:
 
 
 # A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
-# proxy, is asked for again (same 'next' token, same limit) after each pause of
+# proxy, is asked for again (same 'next' token) after each pause of
 # PAGE_RETRY_PAUSES (seconds): about 15 minutes in all, time for the server to
 # restart. These failures come and go: a request the server lost or failed, a
-# server restarting, or a kept-alive connection a firewall dropped.
+# server restarting, or a kept-alive connection a firewall dropped. Each retry
+# also asks for 10% fewer objects (retry_limit), in case the page was too slow
+# to load; the next page goes back to the full limit.
 PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
 PAGE_RETRY_PAUSES = (30, 60, 120, 240, 480)
 
 
-def page_retry_warning(number, source, why, retry):
-    """RETRY: 1 for the first time the page is asked for again."""
-    return (f"page {number}: {why} from {source}: asking again in {PAGE_RETRY_PAUSES[retry - 1]}s "
+def retry_limit(limit, retry):
+    """The page size for RETRY (0: first try) of a page of LIMIT objects: LIMIT
+    less 10% of it (rounded up) per retry, never under 1. LIMIT as given
+    (int or str); "" or None (the server's default) stays as is."""
+    if not limit:
+        return limit
+    limit = int(limit)
+    return max(1, limit - retry * ((limit + 9) // 10))
+
+
+def page_retry_warning(number, source, why, retry, limit):
+    """RETRY: 1 for the first time the page is asked for again, with LIMIT
+    objects (retry_limit)."""
+    smaller = f" with limit {limit}" if limit else ""
+    return (f"page {number}: {why} from {source}: asking again in {PAGE_RETRY_PAUSES[retry - 1]}s{smaller} "
             f"({retry}/{len(PAGE_RETRY_PAUSES)})")
 
 
@@ -1082,11 +1098,13 @@ class CabbyCollection:
     def fail(self, exc, what, method="POST", url=None):
         self.helper.fail(exc, self.ref.side, what, method, url or self.ref.url + "objects/", self.ref.url)
 
-    def object_pages(self, options, token):
-        """misp-cabby's pages, from the page of TOKEN on."""
+    def object_pages(self, options, token, limit=None):
+        """misp-cabby's pages, from the page of TOKEN on, with LIMIT objects
+        each instead of --limit when given (a page retry)."""
+        limit = limit or options.limit
         return self.root.object_pages(
             self.ref.collection_id,
-            limit=int(options.limit) if options.limit else None,
+            limit=int(limit) if limit else None,
             match=options.filters() or None,
             next_token=token or None,
             # The script passes --added-after normalised by format_stamp: the
@@ -1110,18 +1128,24 @@ class CabbyCollection:
                 # Without a 'next' token, only the first page can be asked for again.
                 if why and retries < len(PAGE_RETRY_PAUSES) and (token or not number):
                     retries += 1
-                    report.warn(page_retry_warning(number + 1, self.name, why, retries))
+                    limit = retry_limit(options.limit, retries)
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit))
                     time.sleep(PAGE_RETRY_PAUSES[retries - 1])
                     # On new connections: the timeout may come from a dead kept-alive one.
                     self.helper.drop_connections()
-                    pages = self.object_pages(options, token)
+                    pages = self.object_pages(options, token, limit)
                     continue
                 self.fail(exc, f"page {number + 1}: read from {self.name}", "GET")
             number += 1
-            retries = 0
             last = self.helper.last
             headers = last.get("headers") or {}
             more, token = bool(page.get("more")), page.get("next") or ""
+            if retries and more and token:
+                # misp-cabby keeps the retry's smaller limit for the pages after:
+                # go on from this page's token with the full limit. (A server
+                # paging without 'next' keeps it: only its first page is retried.)
+                pages = self.object_pages(options, token)
+            retries = 0
             yield Page(page.get("objects") or [], more, token, time.monotonic() - started, last.get("size", 0),
                        headers.get("X-TAXII-Date-Added-Last") or "", headers.get("Date") or "")
             if more and not token and not warned:
@@ -2121,19 +2145,22 @@ class CurlCollection:
         ctl, side = self.ctl, self.side
         token = options.next
         number = retries = 0
+        limit = options.limit
         while True:
-            result = ctl.http(side, "GET", self.url, query=options.query(token))
+            result = ctl.http(side, "GET", self.url, query=options.query(token, limit))
             if result.code != 200:
                 why = self.retry_reason(result)
                 if why and retries < len(PAGE_RETRY_PAUSES):
                     retries += 1
-                    report.warn(page_retry_warning(number + 1, self.name, why, retries))
+                    limit = retry_limit(options.limit, retries)
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit))
                     time.sleep(PAGE_RETRY_PAUSES[retries - 1])
                     continue
                 ctl.http_fail(side, f"page {number + 1}: pull from {side}")
                 raise SystemExit(1)
             number += 1
             retries = 0
+            limit = options.limit
             try:
                 objects, more, new_token = parse_page(ctl.body)
             except TaxiiError as error:

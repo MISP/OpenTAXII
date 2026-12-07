@@ -19,10 +19,12 @@ set -Eeuo pipefail
 readonly CTL_VERSION=0.1.0
 readonly TAXII_MT='application/taxii+json;version=2.1'
 # A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
-# proxy, is asked for again (same 'next' token, same limit) after each pause of
+# proxy, is asked for again (same 'next' token) after each pause of
 # PAGE_RETRY_PAUSES (seconds): about 15 minutes in all, time for the server to
 # restart. These failures come and go: a request the server lost or failed, a
-# server restarting, or a kept-alive connection a firewall dropped.
+# server restarting, or a kept-alive connection a firewall dropped. Each retry
+# also asks for 10% fewer objects (retry_limit), in case the page was too slow
+# to load; the next page goes back to the full limit.
 readonly PAGE_RETRY_PAUSES=(30 60 120 240 480)
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SCRIPT_PATH
@@ -1094,7 +1096,7 @@ CONFIG = {}
 EVENTS = False
 LAST = {}
 SESSIONS = []
-# See PAGE_RETRY_PAUSES in the script.
+# See PAGE_RETRY_PAUSES and retry_limit in the script.
 PAGE_RETRY_PAUSES = (30, 60, 120, 240, 480)
 PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
 # Characters of match[id] values per manifest request: gunicorn refuses
@@ -1366,6 +1368,15 @@ class Target:
         emit("WARN", f"{label}: {self.side} accepted {accepted}, refused {refused} (saved to {self.rejects})")
 
 
+def retry_limit(limit, retry):
+    """The page size for RETRY (0: first try) of a page of LIMIT objects: LIMIT
+    less 10% of it (rounded up) per retry, never under 1. None (the server's
+    default) stays None."""
+    if not limit:
+        return limit
+    return max(1, limit - retry * ((limit + 9) // 10))
+
+
 def retry_reason(exc):
     """What makes EXC a failure worth asking again for (PAGE_RETRY_PAUSES), or ""."""
     if isinstance(exc, requests.ReadTimeout):
@@ -1384,10 +1395,10 @@ def pull(args, target, out, stats):
         field, _, value = item.partition("=")
         match.setdefault(field, []).append(value)
 
-    def object_pages(token):
+    def object_pages(token, limit=None):
         # The script passes --added-after normalised by taxii.py stamp: the
-        # exact form misp-cabby accepts.
-        return root.object_pages(args.src_collection, limit=args.limit, match=match or None,
+        # exact form misp-cabby accepts. LIMIT: a page retry's smaller limit.
+        return root.object_pages(args.src_collection, limit=limit or args.limit, match=match or None,
                                  next_token=token, added_after=args.added_after or None)
 
     token = args.next
@@ -1410,16 +1421,23 @@ def pull(args, target, out, stats):
             if why and retries < len(PAGE_RETRY_PAUSES) and (token or not number):
                 pause = PAGE_RETRY_PAUSES[retries]
                 retries += 1
-                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again in {pause}s "
+                limit = retry_limit(args.limit, retries)
+                smaller = f" with limit {limit}" if limit else ""
+                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again in {pause}s{smaller} "
                              f"({retries}/{len(PAGE_RETRY_PAUSES)})")
                 time.sleep(pause)
                 # On new connections: the timeout may come from a dead kept-alive one.
                 for session in SESSIONS:
                     session.close()
-                pages = object_pages(token)
+                pages = object_pages(token, limit)
                 continue
             fail(exc, args.src, f"page {number + 1}: read from {args.src}", "GET", op_url)
         number += 1
+        if retries and page.get("more") and page.get("next"):
+            # misp-cabby keeps the retry's smaller limit for the pages after:
+            # go on from this page's token with the full limit. (A server
+            # paging without 'next' keeps it: only its first page is retried.)
+            pages = object_pages(page["next"])
         retries = 0
         headers = LAST.get("headers") or {}
         stamp = taxii.parse_stamp(headers.get("X-TAXII-Date-Added-Last"))
@@ -3075,18 +3093,26 @@ check_side_name() {
     esac
 }
 
+# retry_limit RETRY: the page size for RETRY (0: first try) of a page of
+# PULL_LIMIT objects: PULL_LIMIT less 10% of it (rounded up) per retry, never
+# under 1.
+retry_limit() {
+    local limit=$((PULL_LIMIT - $1 * ((PULL_LIMIT + 9) / 10)))
+    echo $((limit < 1 ? 1 : limit))
+}
+
 # pull_pages SRC RESUME_PREFIX CALLBACK ARGS...: GET every page of the SRC
 # collection; call CALLBACK ARGS ENVELOPE_FILE PAGE for each non-empty page.
 pull_pages() {
     local src=$1 resume=$2
     shift 2
-    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why pause
+    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why pause smaller
     local count more types new_next m summary stamp
     while :; do
         page=$((page + 1))
         RESUME_HINT="$resume${next:+ --next '$next'}"
         QUERY=()
-        if [[ -n $PULL_LIMIT ]]; then QUERY+=("limit=$PULL_LIMIT"); fi
+        if [[ -n $PULL_LIMIT ]]; then QUERY+=("limit=$(retry_limit "$retries")"); fi
         if [[ -n $PULL_ADDED_AFTER ]]; then QUERY+=("added_after=$PULL_ADDED_AFTER"); fi
         for m in "${PULL_MATCH[@]}"; do QUERY+=("match[${m%%=*}]=${m#*=}"); done
         if [[ -n $next ]]; then QUERY+=("next=$next"); fi
@@ -3104,7 +3130,9 @@ pull_pages() {
             if [[ -n $why ]] && (( retries < ${#PAGE_RETRY_PAUSES[@]} )); then
                 pause=${PAGE_RETRY_PAUSES[retries]}
                 retries=$((retries + 1))
-                warn "page $page: $why from $src: asking again in ${pause}s ($retries/${#PAGE_RETRY_PAUSES[@]})"
+                smaller=""
+                if [[ -n $PULL_LIMIT ]]; then smaller=" with limit $(retry_limit "$retries")"; fi
+                warn "page $page: $why from $src: asking again in ${pause}s$smaller ($retries/${#PAGE_RETRY_PAUSES[@]})"
                 sleep "$pause"
                 page=$((page - 1))
                 continue
