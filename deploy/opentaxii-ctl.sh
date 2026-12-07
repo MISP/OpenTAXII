@@ -19,13 +19,18 @@ set -Eeuo pipefail
 readonly CTL_VERSION=0.1.0
 readonly TAXII_MT='application/taxii+json;version=2.1'
 # A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
-# proxy, is asked for again (same 'next' token) after each pause of
-# PAGE_RETRY_PAUSES (seconds): about 15 minutes in all, time for the server to
-# restart. These failures come and go: a request the server lost or failed, a
-# server restarting, or a kept-alive connection a firewall dropped. Each retry
-# also asks for 10% fewer objects (retry_limit), in case the page was too slow
-# to load; the next page goes back to the full limit.
-readonly PAGE_RETRY_PAUSES=(30 60 120 240 480)
+# proxy, is asked for again (same 'next' token) up to 5 times. These failures
+# come and go: a server failing for a moment or restarting, a page the server
+# was too slow to load, or a kept-alive connection a firewall dropped. The
+# pause (seconds) before each retry depends on the failure:
+# - HTTP 502 and 503, the server is down: SERVER_DOWN_PAUSES, about 15 minutes
+#   in all, time for the server to restart;
+# - HTTP 504 and no answer in time, the page was too slow: SLOW_PAGE_PAUSES.
+#   The failed request itself waited minutes, so the retry can follow at once.
+# Each retry also asks for 20% fewer objects (retry_limit), in case the page
+# was too slow to load; the next page goes back to the full limit.
+readonly SERVER_DOWN_PAUSES=(30 60 120 240 480)
+readonly SLOW_PAGE_PAUSES=(0 2 4 8 16)
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SCRIPT_PATH
 readonly SCRIPT_DIR=${SCRIPT_PATH%/*}
@@ -1096,8 +1101,10 @@ CONFIG = {}
 EVENTS = False
 LAST = {}
 SESSIONS = []
-# See PAGE_RETRY_PAUSES and retry_limit in the script.
-PAGE_RETRY_PAUSES = (30, 60, 120, 240, 480)
+# See SERVER_DOWN_PAUSES, SLOW_PAGE_PAUSES and retry_limit in the script.
+SERVER_DOWN_PAUSES = (30, 60, 120, 240, 480)
+SLOW_PAGE_PAUSES = (0, 2, 4, 8, 16)
+PAGE_RETRIES = len(SERVER_DOWN_PAUSES)
 PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
 # Characters of match[id] values per manifest request: gunicorn refuses
 # request lines over 4094 bytes.
@@ -1370,21 +1377,24 @@ class Target:
 
 def retry_limit(limit, retry):
     """The page size for RETRY (0: first try) of a page of LIMIT objects: LIMIT
-    less 10% of it (rounded up) per retry, never under 1. None (the server's
-    default) stays None."""
+    less 20% of it (rounded up) per retry, never under 10% of it (rounded up,
+    so at least 1): 100 gives 80, 60, 40, 20, 10. None (the server's default)
+    stays None."""
     if not limit:
         return limit
-    return max(1, limit - retry * ((limit + 9) // 10))
+    return max((limit + 9) // 10, limit - retry * ((limit + 4) // 5))
 
 
 def retry_reason(exc):
-    """What makes EXC a failure worth asking again for (PAGE_RETRY_PAUSES), or ""."""
+    """What makes EXC a failure worth asking again for, and the pauses
+    before the retries (SERVER_DOWN_PAUSES or SLOW_PAGE_PAUSES); "" if not."""
     if isinstance(exc, requests.ReadTimeout):
-        return f"no answer within {CONFIG['timeout']}s"
+        return f"no answer within {CONFIG['timeout']}s", SLOW_PAGE_PAUSES
     response = getattr(exc, "response", None)
     if isinstance(exc, requests.HTTPError) and response is not None and response.status_code in PROXY_ERRORS:
-        return f"HTTP {response.status_code} ({PROXY_ERRORS[response.status_code]})"
-    return ""
+        code = response.status_code
+        return f"HTTP {code} ({PROXY_ERRORS[code]})", SLOW_PAGE_PAUSES if code == 504 else SERVER_DOWN_PAUSES
+    return "", ()
 
 
 def pull(args, target, out, stats):
@@ -1416,15 +1426,16 @@ def pull(args, target, out, stats):
             complete = True
             break
         except FAILURES as exc:
-            why = retry_reason(exc)
+            why, pauses = retry_reason(exc)
             # Without a 'next' token, only the first page can be asked for again.
-            if why and retries < len(PAGE_RETRY_PAUSES) and (token or not number):
-                pause = PAGE_RETRY_PAUSES[retries]
+            if why and retries < PAGE_RETRIES and (token or not number):
+                pause = pauses[retries]
                 retries += 1
                 limit = retry_limit(args.limit, retries)
+                when = f"in {pause}s" if pause else "now"
                 smaller = f" with limit {limit}" if limit else ""
-                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again in {pause}s{smaller} "
-                             f"({retries}/{len(PAGE_RETRY_PAUSES)})")
+                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again {when}{smaller} "
+                             f"({retries}/{PAGE_RETRIES})")
                 time.sleep(pause)
                 # On new connections: the timeout may come from a dead kept-alive one.
                 for session in SESSIONS:
@@ -3094,11 +3105,11 @@ check_side_name() {
 }
 
 # retry_limit RETRY: the page size for RETRY (0: first try) of a page of
-# PULL_LIMIT objects: PULL_LIMIT less 10% of it (rounded up) per retry, never
-# under 1.
+# PULL_LIMIT objects: PULL_LIMIT less 20% of it (rounded up) per retry, never
+# under 10% of it (rounded up, so at least 1): 100 gives 80, 60, 40, 20, 10.
 retry_limit() {
-    local limit=$((PULL_LIMIT - $1 * ((PULL_LIMIT + 9) / 10)))
-    echo $((limit < 1 ? 1 : limit))
+    local limit=$((PULL_LIMIT - $1 * ((PULL_LIMIT + 4) / 5))) floor=$(((PULL_LIMIT + 9) / 10))
+    echo $((limit < floor ? floor : limit))
 }
 
 # pull_pages SRC RESUME_PREFIX CALLBACK ARGS...: GET every page of the SRC
@@ -3106,7 +3117,7 @@ retry_limit() {
 pull_pages() {
     local src=$1 resume=$2
     shift 2
-    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why pause smaller
+    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why pause when smaller
     local count more types new_next m summary stamp
     while :; do
         page=$((page + 1))
@@ -3118,21 +3129,23 @@ pull_pages() {
         if [[ -n $next ]]; then QUERY+=("next=$next"); fi
         http "$src" GET "$url"
         if [[ $HTTP_CODE != 200 ]]; then
+            pause=${SERVER_DOWN_PAUSES[retries]:-}
             case $HTTP_CODE in
                 502) why="HTTP 502 (bad gateway)" ;;
                 503) why="HTTP 503 (service unavailable)" ;;
-                504) why="HTTP 504 (gateway timeout)" ;;
+                504) why="HTTP 504 (gateway timeout)" pause=${SLOW_PAGE_PAUSES[retries]:-} ;;
                 *) why="" ;;
             esac
             if [[ $HTTP_ERR == *"Operation timed out"* ]]; then
-                why="no answer within ${HTTP_TIMEOUT}s"
+                why="no answer within ${HTTP_TIMEOUT}s" pause=${SLOW_PAGE_PAUSES[retries]:-}
             fi
-            if [[ -n $why ]] && (( retries < ${#PAGE_RETRY_PAUSES[@]} )); then
-                pause=${PAGE_RETRY_PAUSES[retries]}
+            if [[ -n $why ]] && (( retries < ${#SERVER_DOWN_PAUSES[@]} )); then
                 retries=$((retries + 1))
+                when="in ${pause}s"
+                if ((pause == 0)); then when="now"; fi
                 smaller=""
                 if [[ -n $PULL_LIMIT ]]; then smaller=" with limit $(retry_limit "$retries")"; fi
-                warn "page $page: $why from $src: asking again in ${pause}s$smaller ($retries/${#PAGE_RETRY_PAUSES[@]})"
+                warn "page $page: $why from $src: asking again $when$smaller ($retries/${#SERVER_DOWN_PAUSES[@]})"
                 sleep "$pause"
                 page=$((page - 1))
                 continue

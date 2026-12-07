@@ -653,32 +653,44 @@ class TransferJob:
 
 
 # A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
-# proxy, is asked for again (same 'next' token) after each pause of
-# PAGE_RETRY_PAUSES (seconds): about 15 minutes in all, time for the server to
-# restart. These failures come and go: a request the server lost or failed, a
-# server restarting, or a kept-alive connection a firewall dropped. Each retry
-# also asks for 10% fewer objects (retry_limit), in case the page was too slow
-# to load; the next page goes back to the full limit.
+# proxy, is asked for again (same 'next' token) up to PAGE_RETRIES times. These
+# failures come and go: a server failing for a moment or restarting, a page
+# the server was too slow to load, or a kept-alive connection a firewall
+# dropped. The pause (seconds) before each retry depends on the failure:
+# - HTTP 502 and 503, the server is down: SERVER_DOWN_PAUSES, about 15 minutes
+#   in all, time for the server to restart;
+# - HTTP 504 and no answer in time, the page was too slow: SLOW_PAGE_PAUSES.
+#   The failed request itself waited minutes, so the retry can follow at once.
+# Each retry also asks for 20% fewer objects (retry_limit), in case the page
+# was too slow to load; the next page goes back to the full limit.
 PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
-PAGE_RETRY_PAUSES = (30, 60, 120, 240, 480)
+SERVER_DOWN_PAUSES = (30, 60, 120, 240, 480)
+SLOW_PAGE_PAUSES = (0, 2, 4, 8, 16)
+PAGE_RETRIES = len(SERVER_DOWN_PAUSES)
+
+
+def proxy_retry(code):
+    """retry_reason for a page answered with HTTP CODE, in PROXY_ERRORS."""
+    return f"HTTP {code} ({PROXY_ERRORS[code]})", SLOW_PAGE_PAUSES if code == 504 else SERVER_DOWN_PAUSES
 
 
 def retry_limit(limit, retry):
     """The page size for RETRY (0: first try) of a page of LIMIT objects: LIMIT
-    less 10% of it (rounded up) per retry, never under 1. LIMIT as given
-    (int or str); "" or None (the server's default) stays as is."""
+    less 20% of it (rounded up) per retry, never under 10% of it (rounded up,
+    so at least 1): 100 gives 80, 60, 40, 20, 10. LIMIT as given (int or
+    str); "" or None (the server's default) stays as is."""
     if not limit:
         return limit
     limit = int(limit)
-    return max(1, limit - retry * ((limit + 9) // 10))
+    return max((limit + 9) // 10, limit - retry * ((limit + 4) // 5))
 
 
-def page_retry_warning(number, source, why, retry, limit):
+def page_retry_warning(number, source, why, retry, limit, pause):
     """RETRY: 1 for the first time the page is asked for again, with LIMIT
-    objects (retry_limit)."""
+    objects (retry_limit), after PAUSE seconds."""
+    when = f"in {pause}s" if pause else "now"
     smaller = f" with limit {limit}" if limit else ""
-    return (f"page {number}: {why} from {source}: asking again in {PAGE_RETRY_PAUSES[retry - 1]}s{smaller} "
-            f"({retry}/{len(PAGE_RETRY_PAUSES)})")
+    return f"page {number}: {why} from {source}: asking again {when}{smaller} ({retry}/{PAGE_RETRIES})"
 
 
 def decode_token(token):
@@ -990,13 +1002,14 @@ class ClientHelper:
                            f"in {secs(response.elapsed.total_seconds())} ({human_size(self.last['size'])})")
 
     def retry_reason(self, exc):
-        """What makes EXC a failure worth asking again for (PAGE_RETRY_PAUSES), or ""."""
+        """What makes EXC a failure worth asking again for, and the pauses
+        before the retries (SERVER_DOWN_PAUSES or SLOW_PAGE_PAUSES); "" if not."""
         if isinstance(exc, self.read_timeout):
-            return f"no answer within {self.config['timeout']}s"
+            return f"no answer within {self.config['timeout']}s", SLOW_PAGE_PAUSES
         response = getattr(exc, "response", None)
         if isinstance(exc, self.http_error) and response is not None and response.status_code in PROXY_ERRORS:
-            return f"HTTP {response.status_code} ({PROXY_ERRORS[response.status_code]})"
-        return ""
+            return proxy_retry(response.status_code)
+        return "", ()
 
     def drop_connections(self):
         """Close the kept-alive connections: the next requests open new ones."""
@@ -1124,13 +1137,14 @@ class CabbyCollection:
             except StopIteration:
                 return
             except self.helper.failures as exc:
-                why = self.helper.retry_reason(exc)
+                why, pauses = self.helper.retry_reason(exc)
                 # Without a 'next' token, only the first page can be asked for again.
-                if why and retries < len(PAGE_RETRY_PAUSES) and (token or not number):
+                if why and retries < PAGE_RETRIES and (token or not number):
                     retries += 1
                     limit = retry_limit(options.limit, retries)
-                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit))
-                    time.sleep(PAGE_RETRY_PAUSES[retries - 1])
+                    pause = pauses[retries - 1]
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit, pause))
+                    time.sleep(pause)
                     # On new connections: the timeout may come from a dead kept-alive one.
                     self.helper.drop_connections()
                     pages = self.object_pages(options, token, limit)
@@ -2134,12 +2148,13 @@ class CurlCollection:
         self.url = f"{side.collection_url}objects/"
 
     def retry_reason(self, result):
-        """What makes RESULT a failure worth asking again for (PAGE_RETRY_PAUSES), or ""."""
+        """What makes RESULT a failure worth asking again for, and the pauses
+        before the retries (SERVER_DOWN_PAUSES or SLOW_PAGE_PAUSES); "" if not."""
         if result.code in PROXY_ERRORS:
-            return f"HTTP {result.code} ({PROXY_ERRORS[result.code]})"
+            return proxy_retry(result.code)
         if not result.answered and "Operation timed out" in result.error:
-            return f"no answer within {self.ctl.cfg.HTTP_TIMEOUT}s"
-        return ""
+            return f"no answer within {self.ctl.cfg.HTTP_TIMEOUT}s", SLOW_PAGE_PAUSES
+        return "", ()
 
     def pages(self, options, report):
         ctl, side = self.ctl, self.side
@@ -2149,12 +2164,13 @@ class CurlCollection:
         while True:
             result = ctl.http(side, "GET", self.url, query=options.query(token, limit))
             if result.code != 200:
-                why = self.retry_reason(result)
-                if why and retries < len(PAGE_RETRY_PAUSES):
+                why, pauses = self.retry_reason(result)
+                if why and retries < PAGE_RETRIES:
                     retries += 1
                     limit = retry_limit(options.limit, retries)
-                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit))
-                    time.sleep(PAGE_RETRY_PAUSES[retries - 1])
+                    pause = pauses[retries - 1]
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit, pause))
+                    time.sleep(pause)
                     continue
                 ctl.http_fail(side, f"page {number + 1}: pull from {side}")
                 raise SystemExit(1)
