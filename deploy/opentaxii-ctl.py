@@ -402,7 +402,9 @@ class Refused:
         if not self.path or key in self.entries:
             return
         self.entries[key] = clean(message)
-        with open(self.path, "a") as stream:
+        # An id may hold characters UTF-8 cannot encode: a JSON escape like
+        # \ud800 decodes to a lone surrogate.
+        with open(self.path, "a", errors="backslashreplace") as stream:
             stream.write("\t".join(key + (self.entries[key],)) + "\n")
 
     def record(self, objects, status):
@@ -420,7 +422,7 @@ class Refused:
             return 0
         for key in gone:
             del self.entries[key]
-        with open(self.path + ".tmp", "w") as stream:
+        with open(self.path + ".tmp", "w", errors="backslashreplace") as stream:
             for key, message in self.entries.items():
                 stream.write("\t".join(key + (message,)) + "\n")
         os.replace(self.path + ".tmp", self.path)
@@ -4270,7 +4272,8 @@ class Ctl(Output, Processes, Http, TaxiiRequests, Checks, Installation, Transfer
                 os.makedirs(cfg.LOG_DIR, exist_ok=True)
         os.chmod(cfg.LOG_DIR, 0o700)
         self.log_path = f"{cfg.LOG_DIR}/{stamp_now()}-{self.command}.log"
-        self.log_stream = open_private(self.log_path, "a")
+        # As on stderr: a STIX id in a message may not be valid UTF-8.
+        self.log_stream = open_private(self.log_path, "a", errors="backslashreplace")
         latest = f"{cfg.LOG_DIR}/latest.log"
         link = f"{latest}.{os.getpid()}"
         os.symlink(os.path.basename(self.log_path), link)
