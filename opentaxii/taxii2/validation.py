@@ -225,10 +225,8 @@ class Taxii2Next(fields.Field):
     def _deserialize(self, value, attr, data, **kwargs):
         value = super()._deserialize(value, attr, data, **kwargs)
         try:
-            value = (
-                self.parent.persistence_api.parse_next_param(  # type:ignore[union-attr]
-                    value
-                )
+            value = self.parent.persistence_api.parse_next_param(  # type: ignore[union-attr]
+                value
             )
         except:  # noqa
             raise ValidationError("Not a valid value.")
