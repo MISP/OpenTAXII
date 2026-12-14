@@ -7,12 +7,11 @@ title: "Installation"
 Follow the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/) to install uv. From the root of an OpenTAXII source checkout, run the following commands to install OpenTAXII and start the development server.
 
 ``` sh
-uv venv --python 3.11
-uv pip install .
-uv run --no-project opentaxii-run-dev
+uv sync --no-dev
+uv run opentaxii-run-dev
 ```
 
-uv stores the environment in `.venv` and downloads Python 3.11 if it needs to. The development server uses SQLite and listens on port 9000. In another terminal, check that the server is responding.
+uv stores the environment in `.venv`, with the dependency versions locked in `uv.lock`, and downloads a Python (3.11 or later) if it needs to. `--no-dev` leaves out the development tools. The development server uses SQLite and listens on port 9000. In another terminal, check that the server is responding.
 
 ``` sh
 curl --fail http://localhost:9000/management/health
@@ -30,12 +29,12 @@ For an editable installation and the test suite, see [Contributing and developin
 
 ## Install Python
 
-OpenTAXII works with Python versions \>=3.10. You can download Python [here](http://www.python.org/download/) or install it with your operating system's package manager.
+OpenTAXII works with Python versions \>=3.11. You can download Python [here](http://www.python.org/download/) or install it with your operating system's package manager.
 
 You can verify that Python is installed by typing `python` or `python3` in your shell. You should see something like:
 
     $ python3
-    Python 3.10.1 (main, Dec 11 2021, 17:22:55) [GCC 11.1.0] on linux
+    Python 3.13.5 (main, Jun 25 2025, 18:55:22) [GCC 14.2.0] on linux
     Type "help", "copyright", "credits" or "license" for more information.
     >>>
 

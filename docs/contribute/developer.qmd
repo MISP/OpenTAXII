@@ -59,21 +59,20 @@ The embedded MISP logo is by the MISP contributors and is licensed under CC BY 4
 
 ## Set up a development environment
 
-Install uv as described in the [installation guide](../installation/installation.qmd#install-with-uv). From the repository root, create a virtual environment and install an editable copy of OpenTAXII with its development dependencies.
+Install uv as described in the [installation guide](../installation/installation.qmd#install-with-uv). From the repository root, create the virtual environment `.venv` with an editable copy of OpenTAXII and its development dependencies.
 
 ``` sh
-uv venv --python 3.11
-uv pip install -r requirements-dev.txt -e .
+uv sync
 ```
 
-OpenTAXII's package metadata lives in `setup.py`. Use `uv run --no-project` to run commands in `.venv` with the installed package.
+`pyproject.toml` holds OpenTAXII's package metadata, its dependencies, the database drivers as extras (`mysql`, `pymysql`, `postgres`, `postgres-pypy`) and the dependency groups: `test`, `dev` (tests and linters, installed by default), `interrogate`, `docs`, and `deploy` and `taxii-client` for `deploy/setup-env.sh`. `uv.lock` pins the versions of all of them. After changing a dependency in `pyproject.toml`, run `uv lock` and commit `uv.lock` with it. Use `uv run` to run commands in `.venv`.
 
 ## Running the tests
 
 Run the test suite from the repository root. It uses temporary SQLite databases by default.
 
 ``` sh
-uv run --no-project python -m pytest
+uv run python -m pytest
 ```
 
 The CI matrix in `tox.ini` also tests against MySQL, MariaDB, and PostgreSQL.
@@ -93,8 +92,8 @@ GitHub Actions runs this test with a temporary SQLite database.
 The documentation is written in Quarto Markdown and built with [Quarto](https://quarto.org/). From the repository root, install the documentation dependencies and render the book.
 
 ``` sh
-uv pip install -r docs/requirements.txt
-uv run --no-project python docs/render-references.py
+uv sync --group docs
+uv run python docs/render-references.py
 quarto render docs
 ```
 
