@@ -1,3 +1,114 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "misp-opentaxii"
+dynamic = ["version"]
+description = "TAXII server implementation in Python maintained by the MISP Project"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "BSD-3-Clause"
+license-files = ["LICENSE.md"]
+authors = [{name = "EclecticIQ"}]
+maintainers = [{name = "MISP Project"}]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: PyPy",
+    "Topic :: Internet",
+    "Topic :: Security",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "pytz>=2017.2",
+    "misp-libtaxii>=1.2.0",
+    "lxml>=4.3.1",
+    "pyyaml>=3.11",
+    "flask>=0.10.1",
+    "sqlalchemy>=1.4,<2.0",
+    "structlog>=18.1.0",
+    "blinker>=1.4",
+    "pyjwt>=1.4.0",
+    "six>=1.10.0",
+    "stix2>=3.0.1",
+    "marshmallow>=3.10.0",
+]
+
+# Database drivers. mysqlclient and psycopg2-binary for CPython; PyMySQL (pure
+# Python) and psycopg2cffi for PyPy, and PyMySQL for deploy/opentaxii-ctl.py.
+[project.optional-dependencies]
+mysql = ["mysqlclient>=2.0.3"]
+pymysql = ["PyMySQL>=1.1.1"]
+postgres = ["psycopg2-binary>=2.9.1"]
+postgres-pypy = ["psycopg2cffi>=2.9.0"]
+
+[project.urls]
+Homepage = "https://github.com/MISP/OpenTAXII"
+Documentation = "https://misp.github.io/OpenTAXII/"
+"EclecticIQ upstream" = "https://github.com/EclecticIQ/OpenTAXII"
+"MISP Project" = "https://misp-project.org/"
+
+[project.scripts]
+opentaxii-run-dev = "opentaxii.cli.run:run_in_dev_mode"
+opentaxii-create-account = "opentaxii.cli.auth:create_account"
+opentaxii-update-account = "opentaxii.cli.auth:update_account"
+opentaxii-sync-data = "opentaxii.cli.persistence:sync_data_configuration"
+opentaxii-delete-blocks = "opentaxii.cli.persistence:delete_content_blocks"
+opentaxii-add-api-root = "opentaxii.cli.persistence:add_api_root"
+opentaxii-add-collection = "opentaxii.cli.persistence:add_collection"
+opentaxii-job-cleanup = "opentaxii.cli.persistence:job_cleanup"
+
+# Not part of the published package: uv sync installs "dev" by default, pip
+# installs a group with --group NAME (pip 25.1 or later).
+[dependency-groups]
+test = [
+    "pytest>=4.6",
+    "pytest-cov",
+    "factory-boy>=3.2.1",
+]
+interrogate = ["interrogate>=1.5.0"]
+dev = [
+    {include-group = "test"},
+    {include-group = "interrogate"},
+    "flake8",
+    "ipdb",
+    "mypy==2.4.1",
+    "types-six==1.17.0.20261008",
+    "sqlalchemy-stubs==0.4",
+    "types-PyYAML==6.0.12.20261206",
+    "types-pytz==2026.6.0.20261206",
+    "black==26.12.0",
+    "isort==9.0.2",
+]
+docs = ["quartodoc==0.11.1"]
+# deploy/setup-env.sh: the server's gunicorn, and the TAXII client of the
+# deploy scripts. misp-cabby comes from a branch that supports Python 3.11 to
+# 3.15 (its PyPI release: 3.11 and 3.12), see [tool.uv.sources].
+deploy = ["gunicorn>=23.0.0"]
+taxii-client = ["misp-cabby"]
+
+[tool.uv.sources]
+misp-cabby = { git = "https://github.com/chrisr3d/cabby", branch = "fix-python-versions" }
+
+[tool.setuptools.dynamic]
+version = {attr = "opentaxii._version.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["opentaxii", "opentaxii.*"]
+
+[tool.setuptools.package-data]
+opentaxii = ["*.yml"]
+
 [tool.interrogate]
 ignore-init-method = true
 ignore-init-module = true
@@ -36,10 +147,10 @@ exclude = """
 )
 """
 
+# The target versions come from requires-python.
 [tool.black]
 line-length = 88
 skip_string_normalization = true
-target_version = ["py310", "py311"]
 
 [tool.isort]
 profile = "black"
