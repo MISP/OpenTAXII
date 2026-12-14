@@ -4,16 +4,11 @@ title: "Authentication and authorization"
 
 ## Services Authentication (Client-side)
 
-Authentication can be configured per service instance with `authentication_required`. This is a boolean service class field which defines if the client needs to be authenticated before accessing the service.
+For TAXII 2.1, [discovery, API roots and collections](taxii2_apiroot_collections.qmd#who-can-access-the-collection) have separate access controls. Use the same Basic or Bearer credentials described below for protected requests.
 
-::: {.callout-note}
+For TAXII 1.x, authentication can be configured per service instance with `authentication_required`. This is a boolean service class field which defines if the client needs to be authenticated before accessing the service.
 
-OpenTAXII supports session-less token-based authentication as primary method of authentication with fallback to HTTP Basic Authentication.
-:::
-
-If authentication is required, OpenTAXII expects clients to obtain a token first and send it as `Authorization` HTTP header value (formatted as `Bearer TOKENVALUE`) with every TAXII request.
-
-To obtain a token, client sends a `POST` request with username and password to authentication service running on `/management/auth` endpoint.
+OpenTAXII accepts a Bearer token. It also accepts HTTP Basic authentication when `support_basic_auth` is enabled. To use a Bearer token, send a `POST` request with your username and password to `/management/auth`. Include `Authorization: Bearer TOKENVALUE` with each subsequent TAXII request.
 
 Request data can be a form-encoded string or a JSON dictionary with `username` and `password` fields:
 
