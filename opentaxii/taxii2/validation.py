@@ -183,7 +183,8 @@ def _check_storable(item: dict) -> None:
         ("the type in 'id'", "type", item["id"].split("--")[0]),
         ("'spec_version'", "spec_version", item["spec_version"]),
     ):
-        length = columns[column].type.length
+        # String columns, whose type has a length.
+        length = columns[column].type.length  # type: ignore[attr-defined]
         if len(value) > length:
             raise ValueError(f"{name} is longer than {length} characters")
     try:
