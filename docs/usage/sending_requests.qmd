@@ -129,30 +129,129 @@ You should see the following output:
 
 See the [MISP Cabby documentation](https://misp.github.io/cabby/) for more examples.
 
-## TAXII 2
+## TAXII 2.1 {#taxii-2}
 
-### HTTP
+The following examples use the [local API root and collection](taxii2_apiroot_collections.qmd), Bash, curl and [jq](https://jqlang.org/). Run the commands in order in the same terminal. Keep the trailing slash on each endpoint.
 
-You can make HTTP requests directly to the server. The discovery endpoint is at `/taxii2/`. The trailing `/` is important.
+### Discover the API root and collection {#http}
 
-Then, the other endpoints are the ones provided by the [TAXII 2.1 specs](https://docs.oasis-open.org/cti/taxii/v2.1/csprd02/taxii-v2.1-csprd02.html#_Toc16526015).
+Use the [TAXII 2.1](https://docs.oasis-open.org/cti/taxii/v2.1/os/taxii-v2.1-os.html) media type in `Accept`. OpenTAXII returns paths relative to the server's origin, so prepend the scheme, host and port to the path in `default`.
+
+``` sh
+server=http://localhost:9000
+media='application/taxii+json;version=2.1'
+discovery=$(curl -fsS -H "Accept: $media" "$server/taxii2/")
+echo "$discovery" | jq .
+root="$server$(echo "$discovery" | jq -er '.default')"
+curl -fsS -H "Accept: $media" "$root" | jq .
+curl -fsS -H "Accept: $media" "${root}collections/" | jq .
+```
+
+If the server has no default root, replace `.default` with a path selector such as `.api_roots[0]` for the first root. The root advertises its supported `versions` and `max_content_length` in bytes. Find your collection's `id`, optional `alias`, `can_read` and `can_write` in the collection list.
+
+Use the example alias below or replace `identities` with the collection ID. The `objects/` endpoint returns `{}` when the collection is empty.
+
+``` sh
+collection="${root}collections/identities/"
+curl -fsS -H "Accept: $media" "$collection" | jq .
+curl -fsS -H "Accept: $media" "${collection}objects/" | jq .
+```
+
+### Publish a STIX object
+
+Use an account with write access. For a **disposable local instance only**, you can create a test administrator in the server's virtual environment. Skip this step if you already have a writer.
+
+``` bash
+read -rsp 'Choose a local test password: ' password
+opentaxii-create-account --username publisher --password "$password" --admin
+unset password
+```
+
+The example uses HTTP Basic authentication. Curl prompts for the password. Substitute your own username for `publisher` if needed. For a remote server, use HTTPS. If Basic authentication is disabled, use `-H "Authorization: Bearer $token"` with a [token from `/management/auth`](auth.qmd) in place of `-u publisher`.
+
+Send a TAXII envelope with an `objects` array. The collection advertises STIX as the format of each object. The HTTP `Content-Type` describes the enclosing TAXII message.
+
+``` sh
+result=$(curl -fsS -u publisher -H "Accept: $media" \
+  -H "Content-Type: $media" "${collection}objects/" --data-binary '{
+    "objects": [{
+      "type": "identity",
+      "spec_version": "2.1",
+      "id": "identity--7995f040-7448-4ec3-8d61-5f84b595f3a5",
+      "created": "2025-01-01T00:00:00.000Z",
+      "modified": "2025-01-01T00:00:00.000Z",
+      "name": "Example Research",
+      "identity_class": "organization"
+    }]
+  }')
+echo "$result" | jq .
+```
+
+HTTP `202 Accepted` returns a status resource. Its top-level `id` identifies the submission. Check it under the **API root**, even if you submitted to a collection by alias.
+
+``` sh
+job=$(echo "$result" | jq -er '.id')
+curl -fsS -H "Accept: $media" "${root}status/$job/" | jq .
+```
+
+With the built-in SQL backend, expect `status: "complete"`, `success_count: 1` and `failure_count: 0`. If a submission is pending, check the status again. Inspect `failures` for individual errors.
+
+### Read objects and versions
+
+The manifest lists IDs, versions, media types and the date each object was added. Use the STIX ID to retrieve the object itself or list its version timestamps.
+
+``` sh
+id=identity--7995f040-7448-4ec3-8d61-5f84b595f3a5
+curl -fsS -H "Accept: $media" "${collection}manifest/" | jq .
+curl -fsS -H "Accept: $media" "${collection}objects/$id/" | jq .
+curl -fsS -H "Accept: $media" "${collection}objects/$id/versions/" | jq .
+```
+
+Object and manifest queries return the latest version by default. Filter by `match[id]`, `match[type]`, `match[spec_version]` or `match[version]`. Use `added_after` with a UTC timestamp such as `2025-01-01T00:00:00.000Z` to select objects added to the collection after that time, regardless of when they were created.
+
+``` sh
+curl -fsS -G -H "Accept: $media" "${collection}objects/" \
+  --data-urlencode 'match[type]=identity' \
+  --data-urlencode 'match[version]=all' \
+  --data-urlencode 'limit=10' | jq .
+```
+
+When `more` is true, repeat the request with the same filters and limit. Pass the returned `next` value unchanged as an additional query parameter using `--data-urlencode "next=$next"`. Stop when `more` is false or absent.
+
+Deleting an object requires both read and write access. With the SQL backend, `DELETE` on the individual object URL removes **all versions** unless you restrict the request with `match[version]`.
+
+### Troubleshooting requests
+
+To see the HTTP status, headers and error body, replace `-fsS` with `-i` and omit `| jq .` when running curl.
+
+| HTTP status | What to check |
+|---|---|
+| 400 | Check the query parameters, envelope and STIX fields in the response's `description`. |
+| 401 | Supply valid credentials for the requested resource. |
+| 403 | For deletion, check that the account has both read and write access. |
+| 404 | Check the trailing slash, root ID, collection ID or alias, and object ID. An authenticated client can also get 404 when it lacks permission to read or submit objects. |
+| 406 | Send an `Accept` header that allows TAXII 2.1. A request for only TAXII 2.0 is unsupported. |
+| 413 | Split the submission into envelopes within the root's `max_content_length`. |
+| 415 | Set the POST `Content-Type` to `application/taxii+json;version=2.1`. |
 
 By default, OpenTAXII accepts otherwise valid STIX objects with missing required references, such as a Note with no `object_refs` or a Relationship with no `target_ref`. It stores the object as submitted and logs `taxii2.stix.missing_references` at warning level with the object's ID, type, and missing reference fields. Set `taxii2.enforce_required_references: true` in [the server configuration](../installation/configuration.qmd#properties) to reject these requests with HTTP 400.
 
 ### Python
 
+Install the [TAXII client](https://pypi.org/project/taxii2-client/) with `python -m pip install taxii2-client` in a client virtual environment. This example uses the 2.1 client to list public collections under the example root and read the first page of each readable collection.
+
 ``` python
-import taxii2client
+from taxii2client.v21 import Server
 
-# With public discovery
-server = taxii2client.Server(url="http://localhost:9000/taxii2/")
-
-print(server.title)
+server = Server("http://localhost:9000/taxii2/")
 for root in server.api_roots:
     print(root.url)
-
-# With authentication
-api_root = taxii2client.ApiRoot(
-  root.url, user="<username>", password="<password>"
-)
+    for collection in root.collections:
+        print(collection.id, collection.title)
+        if collection.can_read:
+            page = collection.get_objects(limit=10)
+            for obj in page.get("objects", []):
+                print(obj["id"])
 ```
+
+For protected roots, pass `user` and `password` to `Server` when you create it so the client authenticates discovery and subsequent requests.
