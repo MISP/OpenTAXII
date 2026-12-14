@@ -19,6 +19,7 @@ from stix2.exceptions import (
 from stix2.properties import ListProperty, ObjectReferenceProperty, ReferenceProperty
 
 from opentaxii.persistence.api import OpenTAXII2PersistenceAPI
+from opentaxii.persistence.sqldb.taxii2models import STIXObject
 from opentaxii.taxii2.exceptions import ValidationError
 from opentaxii.taxii2.utils import DATETIMEFORMAT, get_object_version
 
@@ -115,26 +116,97 @@ def validate_envelope(
         raise ValidationError("No data")
     try:
         data = json.loads(json_data)
-    except json.JSONDecodeError as e:
+    # JSONDecodeError, and UnicodeDecodeError for bytes that are not UTF-8.
+    except (ValueError, RecursionError) as e:
         raise ValidationError(f"Invalid json: {str(e)}") from e
-    if "objects" not in data:
+    if not isinstance(data, dict) or "objects" not in data:
         raise ValidationError("No objects")
+    if not isinstance(data["objects"], list):
+        raise ValidationError("Invalid objects: not a list")
     for item in data["objects"]:
+        # Any exception makes the object invalid: a server error (HTTP 500)
+        # would hide which object is wrong. Besides STIXError, stix2 raises
+        # plain ValueError (constraints between two properties before 3.0.2,
+        # anything that is not a JSON object), and TypeError, AttributeError
+        # or KeyError in other places.
         try:
-            try:
-                parse(item, allow_custom)
-            except (
-                MissingPropertiesError,
-                AtLeastOnePropertyError,
-                MutuallyExclusivePropertiesError,
-            ) as error:
-                if enforce_required_references:
-                    raise
-                _validate_with_missing_references(item, allow_custom, error)
-        except STIXError as e:
+            _validate_object(item, allow_custom, enforce_required_references)
+        except Exception as e:
+            if not isinstance(e, (STIXError, ValueError)):
+                log.warning(
+                    "taxii2.stix.unexpected_error",
+                    error_type=type(e).__name__,
+                    exc_info=True,
+                )
             raise ValidationError(
-                f"Invalid stix object: {json.dumps(item)}; {str(e)}"
+                f"Invalid stix object: {_dump(item)}; {_describe(e)}"
             ) from e
+
+
+def _validate_object(item, allow_custom, enforce_required_references) -> None:
+    if not isinstance(item, dict):
+        raise ValueError("not a JSON object")
+    try:
+        parse(item, allow_custom)
+    except (
+        MissingPropertiesError,
+        AtLeastOnePropertyError,
+        MutuallyExclusivePropertiesError,
+    ) as error:
+        if enforce_required_references:
+            raise
+        _validate_with_missing_references(item, allow_custom, error)
+    _check_storable(item)
+
+
+def _check_storable(item: dict) -> None:
+    """
+    Check what the persistence API reads from each object, beyond stix2.
+
+    stix2 accepts objects the persistence API cannot store: it makes up a
+    missing ``id``, accepts timestamps without fractional seconds, and with
+    ``allow_custom`` returns objects of a type it does not know unchecked.
+    """
+    for name in ("id", "spec_version"):
+        value = item.get(name)
+        if not isinstance(value, str):
+            raise ValueError(f"'{name}' is missing or not a string")
+        # As STIX identifiers and versions are. Other characters break some
+        # databases: surrogates all of them, NUL PostgreSQL.
+        if not (value.isascii() and value.isprintable()):
+            raise ValueError(f"'{name}' has characters other than printable ASCII")
+    # The columns add_objects stores them in: SQLite takes longer values, MySQL
+    # and PostgreSQL refuse them.
+    columns = STIXObject.__table__.c
+    for name, column, value in (
+        ("'id'", "id", item["id"]),
+        ("the type in 'id'", "type", item["id"].split("--")[0]),
+        ("'spec_version'", "spec_version", item["spec_version"]),
+    ):
+        # String columns, whose type has a length.
+        length = columns[column].type.length  # type: ignore[attr-defined]
+        if len(value) > length:
+            raise ValueError(f"{name} is longer than {length} characters")
+    try:
+        get_object_version(item)
+    except (TypeError, ValueError) as e:
+        name = "modified" if "modified" in item else "created"
+        raise ValueError(
+            f"'{name}' is not a timestamp like 2016-04-06T20:03:48.000Z: {e}"
+        ) from e
+
+
+def _describe(error: Exception) -> str:
+    if isinstance(error, (STIXError, ValueError)):
+        return str(error)
+    return f"{type(error).__name__}: {error}"
+
+
+def _dump(item) -> str:
+    try:
+        return json.dumps(item)
+    except (TypeError, ValueError, RecursionError):
+        return repr(item)
 
 
 class Taxii2DateTime(fields.DateTime):
@@ -153,10 +225,8 @@ class Taxii2Next(fields.Field):
     def _deserialize(self, value, attr, data, **kwargs):
         value = super()._deserialize(value, attr, data, **kwargs)
         try:
-            value = (
-                self.parent.persistence_api.parse_next_param(  # type:ignore[union-attr]
-                    value
-                )
+            value = self.parent.persistence_api.parse_next_param(  # type: ignore[union-attr]
+                value
             )
         except:  # noqa
             raise ValidationError("Not a valid value.")

@@ -1,0 +1,9 @@
+opentaxii-ctl.conf
+*.log
+*.trace
+# venv: the link setup-env.sh makes to the environment (or an environment).
+venv
+# uv and the Pythons it downloads, when setup-env.sh --env puts the
+# environment here.
+uv/
+python/

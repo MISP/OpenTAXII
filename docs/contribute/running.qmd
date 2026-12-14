@@ -7,7 +7,7 @@ Here we describe how to run OpenTAXII in a *development*. Development mode activ
 From the repository root, run the development server in the environment created by the [development setup](developer.qmd).
 
 ``` sh
-uv run --no-project opentaxii-run-dev
+uv run opentaxii-run-dev
 ```
 
 OpenTAXII listens on `localhost:9000`.
