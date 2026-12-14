@@ -13,21 +13,16 @@
 # Installation
 # ---------------------------------------------------------------------------
 
-OPENTAXII_VERSION=1.0.0
-# Package to install. Empty: the wheel of the OPENTAXII_VERSION GitHub release.
-# A .whl file name is looked up next to the script (for machines without
-# access to GitHub; pip still needs PyPI for the dependencies).
-OPENTAXII_PACKAGE=
-GUNICORN_PACKAGE="gunicorn>=23.0.0"   # 22.x has a request smuggling CVE
-# More pip packages, space separated.
-EXTRA_PIP_PACKAGES=
+# setup-env.sh (which install runs) installs OpenTAXII from this checkout,
+# with the versions of its uv.lock, in $INSTALL_DIR/venv: the one Python
+# environment of the server and the scripts.
 
 # TAXII requests: cabby (misp-cabby, TAXII 2.1 client; curl explains its
 # failures) or curl. misp-cabby only speaks HTTPS: curl handles http:// URLs.
-# setup-env.sh installs misp-cabby in venv/ next to the script.
+# With curl, setup-env.sh leaves misp-cabby out of the environment.
 TAXII_CLIENT=cabby
 
-INSTALL_DIR=/opt/opentaxii      # virtualenv in $INSTALL_DIR/venv
+INSTALL_DIR=/opt/opentaxii      # Python environment in $INSTALL_DIR/venv
 CONF_DIR=/etc/opentaxii         # opentaxii.yml and tls/
 DATA_DIR=/var/lib/opentaxii     # SQLite databases
 SERVICE_NAME=opentaxii
@@ -54,8 +49,9 @@ TLS_DAYS=825
 AUTH_SECRET=
 TOKEN_TTL=3600
 
-# Databases. Empty: SQLite files in DATA_DIR. MariaDB example (PyMySQL is
-# installed automatically): mysql+pymysql://opentaxii:PASSWORD@localhost/opentaxii
+# Databases. Empty: SQLite files in DATA_DIR. setup-env.sh installs the driver:
+# PyMySQL for mysql+pymysql, psycopg2 for postgresql. MariaDB example:
+# mysql+pymysql://opentaxii:PASSWORD@localhost/opentaxii
 AUTH_DB_URL=
 DATA_DB_URL=
 

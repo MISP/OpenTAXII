@@ -35,8 +35,9 @@ SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SCRIPT_PATH
 readonly SCRIPT_DIR=${SCRIPT_PATH%/*}
 readonly PROG=${0##*/}
-# The Python environment next to the script, made by setup-env.sh: its Python
-# runs the helpers, and its misp-cabby makes the TAXII requests.
+# The link next to the script to the Python environment setup-env.sh makes
+# (INSTALL_DIR/venv), shared with the server: its Python runs the helpers, and
+# its misp-cabby makes the TAXII requests.
 readonly ENV_DIR=$SCRIPT_DIR/venv
 readonly SETUP_ENV=$SCRIPT_DIR/setup-env.sh
 if [[ -x $ENV_DIR/bin/python ]]; then
@@ -217,7 +218,6 @@ on_exit() {
 # ---------------------------------------------------------------------------
 
 CONFIG_KEYS=(
-    OPENTAXII_VERSION OPENTAXII_PACKAGE GUNICORN_PACKAGE EXTRA_PIP_PACKAGES
     TAXII_CLIENT
     INSTALL_DIR CONF_DIR DATA_DIR SERVICE_NAME SERVICE_USER
     DOMAIN LISTEN_ADDRESS LISTEN_PORT WORKERS TIMEOUT MAX_CONTENT_LENGTH
@@ -231,13 +231,12 @@ CONFIG_KEYS=(
     REMOTE_TOKEN REMOTE_USER REMOTE_PASSWORD REMOTE_CA REMOTE_INSECURE
     PAGE_LIMIT PUSH_BATCH HTTP_TIMEOUT SKIP_REFUSED STATE_DIR LOG_DIR LOG_KEEP BACKUP_DIR
 )
+# Settings of earlier versions, ignored: setup-env.sh installs OpenTAXII from
+# the checkout, with the versions of its uv.lock.
+readonly OBSOLETE_KEYS=" OPENTAXII_VERSION OPENTAXII_PACKAGE GUNICORN_PACKAGE EXTRA_PIP_PACKAGES "
 readonly SECRET_KEYS=" AUTH_SECRET LOCAL_PASSWORD REMOTE_TOKEN REMOTE_PASSWORD "
 
 set_defaults() {
-    OPENTAXII_VERSION=1.0.0
-    OPENTAXII_PACKAGE=""
-    GUNICORN_PACKAGE="gunicorn>=23.0.0"
-    EXTRA_PIP_PACKAGES=""
     TAXII_CLIENT=cabby
     INSTALL_DIR=/opt/opentaxii
     CONF_DIR=/etc/opentaxii
@@ -337,16 +336,14 @@ load_config() {
 
     # Settings in the file that the script does not know: typos.
     while IFS= read -r name; do
-        if [[ " ${CONFIG_KEYS[*]} " != *" $name "* ]]; then
+        if [[ $OBSOLETE_KEYS == *" $name "* ]]; then
+            warn "$name in $CONFIG is no longer used: setup-env.sh installs OpenTAXII from this checkout, with the versions of its uv.lock"
+        elif [[ " ${CONFIG_KEYS[*]} " != *" $name "* ]]; then
             warn "unknown setting $name in $CONFIG (typo?)"
         fi
     done < <(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "$CONFIG")
 
     # Derived values.
-    OPENTAXII_PACKAGE=${OPENTAXII_PACKAGE:-https://github.com/MISP/OpenTAXII/releases/download/$OPENTAXII_VERSION/misp_opentaxii-$OPENTAXII_VERSION-py3-none-any.whl}
-    if [[ $OPENTAXII_PACKAGE != *://* && $OPENTAXII_PACKAGE != /* && $OPENTAXII_PACKAGE == *.whl ]]; then
-        OPENTAXII_PACKAGE=$SCRIPT_DIR/$OPENTAXII_PACKAGE
-    fi
     VENV=$INSTALL_DIR/venv
     CLIENT_MODE=$TAXII_CLIENT
     if (( FORCE_CURL )); then CLIENT_MODE=curl; fi
@@ -1059,7 +1056,7 @@ if __name__ == "__main__":
     COMMANDS[sys.argv[1]](*sys.argv[2:])
 PY
 
-    # TAXII client: misp-cabby's Client21, run with the client virtualenv.
+    # TAXII client: misp-cabby's Client21, run with the environment of setup-env.sh.
     cat >"$TMP/client.py" <<'PY'
 """TAXII 2.1 requests for opentaxii-ctl.sh, made with misp-cabby (cabby.client21).
 
@@ -1566,7 +1563,7 @@ if __name__ == "__main__":
     main()
 PY
 
-    # Server side: runs with the OpenTAXII virtualenv as the service user.
+    # Server side: runs with the Python environment as the service user.
     cat >"$TMP/server.py" <<'PY'
 import os
 import sys
@@ -2459,10 +2456,6 @@ preflight() {
     if ! command -v apt-get >/dev/null; then
         die "apt-get not found" "install python3-venv, curl, openssl and ca-certificates by hand, then rerun"
     fi
-    if [[ $CLIENT_MODE == cabby ]]; then
-        need_client
-        ok "TAXII client: misp-cabby $CLIENT_OK in $ENV_DIR"
-    fi
 
     listeners=$(ss -Hltnp "sport = :$LISTEN_PORT" 2>/dev/null || true)
     if [[ -n $listeners ]]; then
@@ -2479,25 +2472,22 @@ preflight() {
     mkdir -p "${INSTALL_DIR%/*}"
     avail=$(df -Pm "${INSTALL_DIR%/*}" | awk 'NR == 2 {print $4}')
     if (( ${avail:-0} < 300 )); then
-        warn "only ${avail} MB free under ${INSTALL_DIR%/*}: the virtualenv needs about 150 MB"
+        warn "only ${avail} MB free under ${INSTALL_DIR%/*}: the Python environment needs about 200 MB"
     else
         ok "disk: ${avail} MB free under ${INSTALL_DIR%/*}"
     fi
 
-    if [[ $OPENTAXII_PACKAGE == *://* ]]; then
-        rc=0
-        curl -sSfL --range 0-0 -o /dev/null --max-time 30 "$OPENTAXII_PACKAGE" 2>"$TMP/curl.err" || rc=$?
-        if (( rc == 0 )); then
-            ok "package reachable: $OPENTAXII_PACKAGE"
-        else
-            die "cannot download $OPENTAXII_PACKAGE: $(tr -s '\n' ' ' <"$TMP/curl.err")" \
-                "no internet access? Set https_proxy, or put the .whl next to the script and set OPENTAXII_PACKAGE to its file name"
-        fi
-    elif [[ ! -f $OPENTAXII_PACKAGE ]]; then
-        die "OPENTAXII_PACKAGE file not found: $OPENTAXII_PACKAGE"
-    else
-        ok "package file: $OPENTAXII_PACKAGE"
+    # setup-env.sh installs OpenTAXII from the checkout holding the script.
+    local checkout=${SCRIPT_DIR%/*}
+    if [[ ! -f $SETUP_ENV || ! -f $checkout/pyproject.toml ]]; then
+        die "$SCRIPT_DIR is not the deploy directory of an OpenTAXII checkout" \
+            "run the script from a checkout of the OpenTAXII repository: setup-env.sh installs OpenTAXII from it"
     fi
+    if [[ ! -f $checkout/uv.lock ]]; then
+        die "$checkout/uv.lock not found" \
+            "run 'uv lock' in a checkout with access to pypi.org and github.com, and commit uv.lock"
+    fi
+    ok "OpenTAXII checkout: $checkout"
     rc=0
     curl -sSf -o /dev/null --max-time 30 https://pypi.org/simple/pip/ 2>"$TMP/curl.err" || rc=$?
     if (( rc == 0 )); then
@@ -2506,7 +2496,7 @@ preflight() {
         warn "PyPI not reachable: $(tr -s '\n' ' ' <"$TMP/curl.err") - fine if nothing new must be installed"
     else
         die "PyPI not reachable: $(tr -s '\n' ' ' <"$TMP/curl.err")" \
-            "pip downloads the dependencies from pypi.org: set https_proxy or PIP_INDEX_URL"
+            "uv downloads the dependencies from pypi.org: set https_proxy"
     fi
 }
 
@@ -2545,43 +2535,30 @@ create_user_and_dirs() {
     ok "$INSTALL_DIR, $CONF_DIR and $DATA_DIR ready"
 }
 
+# The one Python environment of the server and the script, made by
+# setup-env.sh: OpenTAXII from this checkout, with the versions of its uv.lock.
 install_venv() {
-    local force=$1 system_python venv_python versions extra=()
-    local -a packages=("$OPENTAXII_PACKAGE" "$GUNICORN_PACKAGE")
+    local force=$1 versions opentaxii stix2 gunicorn version
+    local -a args=(--env "$VENV" --config "$CONFIG") modules=(opentaxii gunicorn)
     step "python environment"
-    system_python=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')
-    if [[ -x $VENV/bin/python ]]; then
-        venv_python=$("$VENV/bin/python" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null || echo broken)
-        if [[ ${venv_python%.*} != "${system_python%.*}" ]]; then
-            warn "$VENV uses Python $venv_python, the system has $system_python: recreating it"
-            safe_rm "$VENV"
-        fi
-    fi
-    if [[ ! -x $VENV/bin/python ]]; then
-        run "create virtualenv $VENV (Python $system_python)" python3 -m venv "$VENV"
-    else
-        ok "virtualenv $VENV exists (Python $venv_python)"
-    fi
-    run "upgrade pip" "$VENV/bin/pip" install --disable-pip-version-check -q -U pip
+    if [[ $force == yes ]]; then args+=(--force); fi
+    if [[ $TAXII_CLIENT == curl ]]; then args+=(--no-client); fi
+    run "${SETUP_ENV##*/} ${args[*]}" /bin/sh "$SETUP_ENV" "${args[@]}"
     case "$AUTH_DB_URL $DATA_DB_URL" in
-        *mysql+pymysql*) packages+=(PyMySQL) ;;
+        *mysql+pymysql*) modules+=(pymysql) ;;
     esac
     case "$AUTH_DB_URL $DATA_DB_URL" in
-        *postgresql*) packages+=(psycopg2-binary) ;;
+        *postgresql*) modules+=(psycopg2) ;;
     esac
-    if [[ -n $EXTRA_PIP_PACKAGES ]]; then
-        read -r -a extra <<<"$EXTRA_PIP_PACKAGES"
-        packages+=("${extra[@]}")
+    if ! "$VENV/bin/python" -c "import $(IFS=,; echo "${modules[*]}")"; then
+        die "$VENV lacks one of: ${modules[*]}" "run $SETUP_ENV --env $VENV --config $CONFIG and read its output"
     fi
-    run "pip install ${packages[*]##*/}" "$VENV/bin/pip" install --disable-pip-version-check -q "${packages[@]}"
-    if [[ $force == yes ]]; then
-        run "reinstall ${OPENTAXII_PACKAGE##*/} (--force)" "$VENV/bin/pip" install \
-            --disable-pip-version-check -q --force-reinstall --no-deps "$OPENTAXII_PACKAGE"
-    fi
-    versions=$("$VENV/bin/python" -c 'from importlib.metadata import version as v; print(v("misp-opentaxii"), v("gunicorn"))')
-    ok "installed misp-opentaxii ${versions% *}, gunicorn ${versions#* }"
-    if [[ ${versions% *} != "$OPENTAXII_VERSION" ]]; then
-        warn "OPENTAXII_VERSION is $OPENTAXII_VERSION but misp-opentaxii ${versions% *} is installed"
+    versions=$("$VENV/bin/python" -c 'import sys; from importlib.metadata import version as v; print(v("misp-opentaxii"), v("stix2"), v("gunicorn"), "%d.%d.%d" % sys.version_info[:3])')
+    read -r opentaxii stix2 gunicorn version <<<"$versions"
+    ok "$VENV: Python $version, misp-opentaxii $opentaxii, stix2 $stix2, gunicorn $gunicorn"
+    if [[ $TAXII_CLIENT == cabby ]]; then
+        need_client
+        ok "TAXII client: misp-cabby $CLIENT_OK in $ENV_DIR"
     fi
 }
 
@@ -3656,13 +3633,14 @@ cmd_uninstall() {
     step "remove files"
     safe_rm "$INSTALL_DIR"
     info "kept: $CONF_DIR (configuration, TLS), $DATA_DIR (data), user $SERVICE_USER"
+    info "the Python environment $VENV went with $INSTALL_DIR, TAXII client included: $SETUP_ENV sets it up again"
     info "'$0 install' reinstalls with the same data; '$0 purge' removes everything"
 }
 
 do_purge() {
     local backup=$1
     lock
-    warn "purge deletes: service $SERVICE_NAME, $INSTALL_DIR, $CONF_DIR (configuration and TLS key), $DATA_DIR (all accounts, collections and objects), $STATE_DIR (sync watermarks), user $SERVICE_USER"
+    warn "purge deletes: service $SERVICE_NAME, $INSTALL_DIR (Python environment), $CONF_DIR (configuration and TLS key), $DATA_DIR (all accounts, collections and objects), $STATE_DIR (sync watermarks), user $SERVICE_USER"
     if [[ $backup == no ]]; then
         warn "--no-backup: nothing will be kept"
     fi
@@ -3685,7 +3663,7 @@ do_purge() {
     if [[ -e /tmp/auth.db || -e /tmp/data.db ]]; then
         info "/tmp/auth.db and /tmp/data.db are OpenTAXII defaults from commands run without OPENTAXII_CONFIG; delete them by hand if unused"
     fi
-    info "kept: the run logs in $LOG_DIR, $CONFIG and the environment $ENV_DIR"
+    info "kept: the run logs in $LOG_DIR and $CONFIG"
 }
 
 cmd_purge() {
@@ -3790,17 +3768,17 @@ cmd_report() {
         section "installation"
         capture ls -la "$INSTALL_DIR" "$CONF_DIR" "$CONF_DIR/tls" "$DATA_DIR"
         capture id "$SERVICE_USER"
-        if [[ -x $VENV/bin/pip ]]; then
-            capture "$VENV/bin/python" --version
-            capture "$VENV/bin/pip" list --disable-pip-version-check
-        fi
-        section "environment $ENV_DIR (TAXII_CLIENT=$TAXII_CLIENT, this run: $CLIENT_MODE)"
-        if [[ -x $ENV_DIR/bin/pip ]]; then
-            capture "$ENV_DIR/bin/python" --version
-            capture "$ENV_DIR/bin/pip" list --disable-pip-version-check
-        else
-            echo "no virtualenv in $ENV_DIR: run $SETUP_ENV"
-        fi
+        section "Python environment $VENV (TAXII_CLIENT=$TAXII_CLIENT, this run: $CLIENT_MODE)"
+        capture ls -ld "$ENV_DIR"
+        local env
+        # The environments of uv have no pip.
+        for env in $(readlink -f "$VENV" "$ENV_DIR" | sort -u); do
+            if [[ -x $env/bin/python ]]; then
+                capture "$env/bin/python" -c "import sys, importlib.metadata as m; print(sys.executable, 'Python', sys.version.split()[0]); print(*sorted(f\"{d.metadata['Name']} {d.version}\" for d in m.distributions()), sep='\\n')"
+            else
+                echo "no environment in $env: run $SETUP_ENV"
+            fi
+        done
         section "$UNIT_FILE"
         capture cat "$UNIT_FILE"
         section "$SERVER_YML"
@@ -3860,17 +3838,19 @@ Usage: $PROG [options] COMMAND [arguments]
 Options (anywhere on the line):
   -c, --config FILE   configuration (default: opentaxii-ctl.conf next to the
                       script, or \$OPENTAXII_CTL_CONFIG)
-  -v, --verbose       show the output of apt, pip, systemctl and HTTP details
+  -v, --verbose       show the output of apt, setup-env.sh, systemctl and HTTP details
   -d, --debug         also write a shell trace and HTTP headers next to the log
   -y, --yes           do not ask for confirmation
       --curl          send TAXII requests with curl instead of the TAXII client
   -h, --help          this help
 
 Install and set up:
-  install [--force]        packages, virtualenv, TLS, server config, systemd
-                           service, then account, API root and collection from
-                           the config. Rerun it after changing the config.
-                           --force reinstalls the OpenTAXII package.
+  install [--force]        packages, Python environment (setup-env.sh:
+                           OpenTAXII from this checkout), TLS, server config,
+                           systemd service, then account, API root and
+                           collection from the config. Rerun it after changing
+                           the config or a git pull. --force recreates the
+                           Python environment.
   setup                    only (re)create the account, API root and collection;
                            stores LOCAL_PASSWORD on the server
   collection-add [TITLE] [DESCRIPTION] [--id UUID] [--alias A] [--public] [--public-write]
@@ -3919,11 +3899,12 @@ Move objects (SRC and DST are local or remote):
 Service and removal:
   start | stop | restart
   backup                   configuration and databases to BACKUP_DIR
-  uninstall                remove service and virtualenv; keep config, data, user
+  uninstall                remove service and Python environment; keep config,
+                           data, user
   reinstall [--purge] [--force]
                            uninstall + install; --purge starts from scratch
-  purge [--no-backup]      remove service, virtualenv, config, TLS, data and
-                           user (backup first unless --no-backup)
+  purge [--no-backup]      remove service, Python environment, config, TLS,
+                           data and user (backup first unless --no-backup)
 
 Support:
   report                   bundle system info, config, service state, journal,
@@ -3931,8 +3912,11 @@ Support:
                            secrets redacted
 
 TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby),
-which setup-env.sh installs in venv/ next to the script. When it fails without
-an answer from the server, the script repeats the request with curl and shows
+which setup-env.sh installs in the Python environment of the server,
+INSTALL_DIR/venv (venv/ next to the script links to it). Run setup-env.sh, or
+install, after a git pull: the server runs OpenTAXII from this checkout, with
+the versions of its uv.lock. When the TAXII client fails without an answer
+from the server, the script repeats the request with curl and shows
 what curl sees (TLS or connection error). curl handles the requests itself
 with --curl, TAXII_CLIENT=curl, and for http:// URLs, which misp-cabby
 refuses.
