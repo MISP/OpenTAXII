@@ -92,7 +92,7 @@ def _foreign_key_facts(constraint: Any) -> dict[str, Any]:
 
 
 def _column_facts(column: Any) -> dict[str, Any]:
-    declared, variants = _unwrap(column.type)
+    declared, variants = column.type, column.type._variant_mapping
     facts = {"type": _describe(declared)}
     # What each engine stores: a with_variant() type, or what a TypeDecorator
     # (GUID, UTCDateTime) picks for it.
@@ -108,15 +108,6 @@ def _column_facts(column: Any) -> dict[str, Any]:
     if column.server_default is not None:
         facts["server_default"] = str(column.server_default.arg)
     return facts
-
-
-def _unwrap(type_: Any) -> tuple[Any, dict[str, Any]]:
-    """Split a column type into the declared type and its dialect variants."""
-    # SQLAlchemy 1.4 wraps a with_variant() type in a Variant; 2.x keeps the
-    # variants on the type itself.
-    if type(type_).__name__ == "Variant":
-        return type_.impl, dict(type_.mapping)
-    return type_, dict(getattr(type_, "_variant_mapping", {}))
 
 
 def _dialect(name: str) -> Any:
