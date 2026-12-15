@@ -77,6 +77,16 @@ uv run python -m pytest
 
 The CI matrix in `tox.ini` also tests against MySQL, MariaDB, and PostgreSQL.
 
+### Database schema snapshot
+
+`tests/schema_snapshot.yml` records the schema the models define: every table's columns with their type, length, nullability, and default, and its primary key, foreign keys, indexes, and unique constraints. `tests/test_schema_snapshot.py` compares it with the models, and with the database the tests create on each engine of the matrix. OpenTAXII only creates missing tables, so existing databases keep the schema they were created with; the test fails when a model change would make new databases differ from them.
+
+When a schema change is intended, regenerate the snapshot and commit it with the change, together with a way to migrate existing databases.
+
+``` sh
+uv run python -m tests.schema_snapshot
+```
+
 ### MISP feed round trip
 
 This test converts two saved MISP events to STIX 2.1 with `misp-stix`. It uses `misp-cabby` to upload them over HTTPS to a local OpenTAXII server, then checks the submission status and compares all objects retrieved across multiple pages with the converted bundle. The client and server use the same `misp-libtaxii` installation. [CIRCL OSINT feed](https://www.circl.lu/doc/misp/feed-osint/)
