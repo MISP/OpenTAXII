@@ -1,11 +1,18 @@
 import json
 from datetime import datetime
+from typing import List, Optional
 
 import pytz
 from sqlalchemy import schema, types
 from sqlalchemy.dialects import mysql
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship, validates
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    DynamicMapped,
+    Mapped,
+    mapped_column,
+    relationship,
+    validates,
+)
 
 __all__ = [
     'Base',
@@ -17,7 +24,10 @@ __all__ = [
     'Subscription',
 ]
 
-Base = declarative_base(name='Model')
+
+class Base(DeclarativeBase):
+    """Declarative base of the TAXII 1 tables."""
+
 
 MYSQL_LARGE_BINARY = mysql.MEDIUMBLOB()
 
@@ -29,7 +39,9 @@ def get_utc_now():
 class AbstractModel(Base):
     __abstract__ = True
 
-    date_created = schema.Column(types.DateTime(timezone=True), default=get_utc_now)
+    date_created: Mapped[Optional[datetime]] = mapped_column(
+        types.DateTime(timezone=True), default=get_utc_now
+    )
 
 
 collection_to_content_block = schema.Table(
@@ -54,29 +66,30 @@ class ContentBlock(AbstractModel):
 
     __tablename__ = 'content_blocks'
 
-    id = schema.Column(types.Integer, primary_key=True)
-    message = schema.Column(types.Text, nullable=True)
+    id: Mapped[int] = mapped_column(types.Integer, primary_key=True)
+    message: Mapped[Optional[str]] = mapped_column(types.Text, nullable=True)
 
-    timestamp_label = schema.Column(
+    timestamp_label: Mapped[Optional[datetime]] = mapped_column(
         types.DateTime(timezone=True), default=get_utc_now, index=True
     )
 
-    inbox_message_id = schema.Column(
+    inbox_message_id: Mapped[Optional[int]] = mapped_column(
         types.Integer,
         schema.ForeignKey('inbox_messages.id', onupdate='CASCADE', ondelete='CASCADE'),
         nullable=True,
     )
 
     content_type = types.LargeBinary().with_variant(MYSQL_LARGE_BINARY, 'mysql')
-    content = schema.Column(content_type, nullable=False)
+    content: Mapped[bytes] = mapped_column(content_type, nullable=False)
 
-    binding_id = schema.Column(types.String(300), index=True)
-    binding_subtype = schema.Column(types.String(300), index=True)
+    binding_id: Mapped[Optional[str]] = mapped_column(types.String(300), index=True)
+    binding_subtype: Mapped[Optional[str]] = mapped_column(
+        types.String(300), index=True
+    )
 
-    collections = relationship(
-        'DataCollection',
+    collections: DynamicMapped['DataCollection'] = relationship(
         secondary=collection_to_content_block,
-        backref='content_blocks',
+        back_populates='content_blocks',
         lazy='dynamic',
     )
 
@@ -117,16 +130,22 @@ class Service(AbstractModel):
 
     __tablename__ = 'services'
 
-    id = schema.Column(types.String(150), primary_key=True)
-    type = schema.Column(types.String(150))
+    id: Mapped[str] = mapped_column(types.String(150), primary_key=True)
+    type: Mapped[Optional[str]] = mapped_column(types.String(150))
 
-    _properties = schema.Column(types.Text, nullable=False)
+    _properties: Mapped[str] = mapped_column(types.Text, nullable=False)
 
-    collections = relationship(
-        'DataCollection', secondary=service_to_collection, backref='services'
+    collections: Mapped[List['DataCollection']] = relationship(
+        secondary=service_to_collection, back_populates='services'
     )
+    inbox_messages: Mapped[List['InboxMessage']] = relationship(
+        back_populates='service'
+    )
+    subscriptions: Mapped[List['Subscription']] = relationship(back_populates='service')
 
-    date_updated = schema.Column(types.DateTime(timezone=True), default=get_utc_now)
+    date_updated: Mapped[Optional[datetime]] = mapped_column(
+        types.DateTime(timezone=True), default=get_utc_now
+    )
 
     @property
     def properties(self):
@@ -141,16 +160,31 @@ class DataCollection(AbstractModel):
 
     __tablename__ = 'data_collections'
 
-    id = schema.Column(types.Integer, primary_key=True)
-    name = schema.Column(types.String(300), index=True, unique=True)
-    type = schema.Column(types.String(150))
-    description = schema.Column(types.Text, nullable=True)
+    id: Mapped[int] = mapped_column(types.Integer, primary_key=True)
+    name: Mapped[Optional[str]] = mapped_column(
+        types.String(300), index=True, unique=True
+    )
+    type: Mapped[Optional[str]] = mapped_column(types.String(150))
+    description: Mapped[Optional[str]] = mapped_column(types.Text, nullable=True)
 
-    accept_all_content = schema.Column(types.Boolean, default=False)
-    bindings = schema.Column(types.Text)
+    accept_all_content: Mapped[Optional[bool]] = mapped_column(
+        types.Boolean, default=False
+    )
+    bindings: Mapped[Optional[str]] = mapped_column(types.Text)
 
-    available = schema.Column(types.Boolean, default=True)
-    volume = schema.Column(types.Integer, default=0)
+    available: Mapped[Optional[bool]] = mapped_column(types.Boolean, default=True)
+    volume: Mapped[Optional[int]] = mapped_column(types.Integer, default=0)
+
+    content_blocks: Mapped[List[ContentBlock]] = relationship(
+        secondary=collection_to_content_block, back_populates='collections'
+    )
+    services: Mapped[List[Service]] = relationship(
+        secondary=service_to_collection, back_populates='collections'
+    )
+    result_sets: Mapped[List['ResultSet']] = relationship(back_populates='collection')
+    subscriptions: Mapped[List['Subscription']] = relationship(
+        back_populates='collection'
+    )
 
     def __repr__(self):
         return 'DataCollection(name={obj.name}, type={obj.type})'.format(obj=self)
@@ -160,40 +194,46 @@ class InboxMessage(AbstractModel):
 
     __tablename__ = 'inbox_messages'
 
-    id = schema.Column(types.Integer, primary_key=True)
+    id: Mapped[int] = mapped_column(types.Integer, primary_key=True)
 
-    message_id = schema.Column(types.Text)
-    result_id = schema.Column(types.Text, nullable=True)
+    message_id: Mapped[Optional[str]] = mapped_column(types.Text)
+    result_id: Mapped[Optional[str]] = mapped_column(types.Text, nullable=True)
 
-    record_count = schema.Column(types.Integer, nullable=True)
-    partial_count = schema.Column(types.Boolean, default=False)
+    record_count: Mapped[Optional[int]] = mapped_column(types.Integer, nullable=True)
+    partial_count: Mapped[Optional[bool]] = mapped_column(types.Boolean, default=False)
 
-    subscription_collection_name = schema.Column(types.Text, nullable=True)
-    subscription_id = schema.Column(types.Text, nullable=True)
+    subscription_collection_name: Mapped[Optional[str]] = mapped_column(
+        types.Text, nullable=True
+    )
+    subscription_id: Mapped[Optional[str]] = mapped_column(types.Text, nullable=True)
 
-    exclusive_begin_timestamp_label = schema.Column(
+    exclusive_begin_timestamp_label: Mapped[Optional[datetime]] = mapped_column(
         types.DateTime(timezone=True), nullable=True
     )
-    inclusive_end_timestamp_label = schema.Column(
+    inclusive_end_timestamp_label: Mapped[Optional[datetime]] = mapped_column(
         types.DateTime(timezone=True), nullable=True
     )
 
     original_message_type = types.LargeBinary().with_variant(
         MYSQL_LARGE_BINARY, 'mysql'
     )
-    original_message = schema.Column(original_message_type, nullable=False)
+    original_message: Mapped[bytes] = mapped_column(
+        original_message_type, nullable=False
+    )
 
-    content_block_count = schema.Column(types.Integer)
+    content_block_count: Mapped[Optional[int]] = mapped_column(types.Integer)
 
     # FIXME: should be a proper reference ID
-    destination_collections = schema.Column(types.Text, nullable=True)
+    destination_collections: Mapped[Optional[str]] = mapped_column(
+        types.Text, nullable=True
+    )
 
-    service_id = schema.Column(
+    service_id: Mapped[Optional[str]] = mapped_column(
         types.String(150),
         schema.ForeignKey('services.id', onupdate="CASCADE", ondelete="CASCADE"),
     )
 
-    service = relationship('Service', backref='inbox_messages')
+    service: Mapped[Optional[Service]] = relationship(back_populates='inbox_messages')
 
     def __repr__(self):
         return 'InboxMessage(id={obj.message_id}, created={obj.date_created})'.format(
@@ -205,44 +245,52 @@ class ResultSet(AbstractModel):
 
     __tablename__ = 'result_sets'
 
-    id = schema.Column(types.String(150), primary_key=True)
+    id: Mapped[str] = mapped_column(types.String(150), primary_key=True)
 
-    collection_id = schema.Column(
+    collection_id: Mapped[Optional[int]] = mapped_column(
         types.Integer,
         schema.ForeignKey(
             'data_collections.id', onupdate='CASCADE', ondelete='CASCADE'
         ),
     )
 
-    collection = relationship('DataCollection', backref='result_sets')
+    collection: Mapped[Optional[DataCollection]] = relationship(
+        back_populates='result_sets'
+    )
 
-    bindings = schema.Column(types.Text)
+    bindings: Mapped[Optional[str]] = mapped_column(types.Text)
 
-    begin_time = schema.Column(types.DateTime(timezone=True), nullable=True)
-    end_time = schema.Column(types.DateTime(timezone=True), nullable=True)
+    begin_time: Mapped[Optional[datetime]] = mapped_column(
+        types.DateTime(timezone=True), nullable=True
+    )
+    end_time: Mapped[Optional[datetime]] = mapped_column(
+        types.DateTime(timezone=True), nullable=True
+    )
 
 
 class Subscription(AbstractModel):
 
     __tablename__ = 'subscriptions'
 
-    id = schema.Column(types.String(150), primary_key=True)
+    id: Mapped[str] = mapped_column(types.String(150), primary_key=True)
 
-    collection_id = schema.Column(
+    collection_id: Mapped[Optional[int]] = mapped_column(
         types.Integer,
         schema.ForeignKey(
             'data_collections.id', onupdate='CASCADE', ondelete='CASCADE'
         ),
     )
-    collection = relationship('DataCollection', backref='subscriptions')
+    collection: Mapped[Optional[DataCollection]] = relationship(
+        back_populates='subscriptions'
+    )
 
-    params = schema.Column(types.Text, nullable=True)
+    params: Mapped[Optional[str]] = mapped_column(types.Text, nullable=True)
 
     # FIXME: proper enum type
-    status = schema.Column(types.String(150))
+    status: Mapped[Optional[str]] = mapped_column(types.String(150))
 
-    service_id = schema.Column(
+    service_id: Mapped[Optional[str]] = mapped_column(
         types.String(150),
         schema.ForeignKey('services.id', onupdate="CASCADE", ondelete="CASCADE"),
     )
-    service = relationship('Service', backref='subscriptions')
+    service: Mapped[Optional[Service]] = relationship(back_populates='subscriptions')

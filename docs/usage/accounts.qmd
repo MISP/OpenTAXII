@@ -2,27 +2,62 @@
 title: "Accounts"
 ---
 
-Accounts can be created with CLI commands or with custom code talking to a specific Persistent API implementation/backend.
+Run account commands in the server's Python environment with `OPENTAXII_CONFIG` set to the absolute path of its configuration file.
+Use the service account so the server can still write to its databases.
+
+## Grant access to one TAXII 2.1 collection
+
+First [create a private collection](taxii2_apiroot_collections.qmd#cli-commands) by omitting the public flags.
+Copy its UUID from the collection list.
+An administrator can access every collection, so give each client a separate non-administrator account.
+
+Run this example in an interactive Python session with the SQL authentication backend.
+It creates a reader and prompts for its password.
+For a publisher, use a different username and `["write"]`.
+Grant both permissions only to clients that need both.
+
+``` python
+from getpass import getpass
+from uuid import UUID
+from opentaxii.cli import app
+
+collection_id = str(UUID(input("Collection UUID: ")))
+with app.app_context():
+    auth = app.taxii_server.auth
+    account = auth.api.create_account("reader", getpass("Password: "))
+    account.permissions = {collection_id: ["read"]}
+    auth.update_account(account, None)
+```
+
+Use the collection UUID as the permission key even when the collection has an alias.
+The account helper checks these UUIDs against the collections across all API roots and drops unknown entries.
+After creation or a password change, request the [collection metadata](sending_requests.qmd#taxii-2) as that client.
+For a reader on a private collection, expect `can_read: true` and `can_write: false`.
 
 ## Manual commands
 
+The CLI creates accounts and changes passwords or administrator status.
+A new account without `--admin` has no explicit collection grants.
+The CLI accepts passwords as arguments, which may be visible in shell history and process listings.
+
 ``` shell
-opentaxii-create-account --username <username> --password <pass> --admin
-
-# Update password
-opentaxii-update-account --username <username> --field password --value <pass>
-
-# Set admin
-opentaxii-update-account --username <username> --field admin --value yes
-# Reset admin
-opentaxii-update-account --username <username> --field admin --value no
+opentaxii-create-account --username "$username" --password "$password"
+opentaxii-update-account --username "$username" --field password --value "$new_password"
+opentaxii-update-account --username "$username" --field admin --value yes
+opentaxii-update-account --username "$username" --field admin --value no
 ```
 
 ## Sync data
 
+On an instance with TAXII 1 enabled, `opentaxii-sync-data` synchronizes the account list along with the TAXII 1 configuration.
+It **deletes accounts omitted from the file**, even without `--force-delete`.
+Use the account API above for a single change.
+
 ``` yaml
 accounts:
-- username: admin
-    password: admin
-    is_admin: yes
+  - username: reader
+    password: "replace-with-a-unique-password"
+    is_admin: false
+    permissions:
+      "7ad22bcd-5586-433c-a91b-f651004046e2": ["read"]
 ```

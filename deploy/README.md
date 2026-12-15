@@ -69,11 +69,11 @@ One Python environment serves the server and both scripts: `INSTALL_DIR/venv` (`
 
 1. Python: as root, it installs `python3` with apt-get when it's missing. `--python VERSION` (or `-p`, 3.11 to 3.15) uses `python3.X` when it's installed, and otherwise lets uv download that Python into `INSTALL_DIR/python`: `./setup-env.sh --python 3.12`. Without `--python`, an existing environment keeps its Python.
 2. uv: the `uv` on the `PATH`, or else a pinned uv that it installs from PyPI in `INSTALL_DIR/uv` (with `python3-venv`).
-3. Packages: `uv sync` installs OpenTAXII from the checkout with the exact versions of the repository's `uv.lock`, the ones of a development environment made with `uv sync`. It adds the `deploy` dependency group (gunicorn), the `taxii-client` group (misp-cabby, from a branch that supports Python 3.11 to 3.15), and the database driver of the configuration: PyMySQL for `mysql+pymysql`, psycopg2 for `postgresql`. `--no-client` leaves misp-cabby out (set `TAXII_CLIENT=curl`), and `--force` recreates the environment from scratch.
+3. Packages: `uv sync` installs OpenTAXII from the checkout with the exact versions of the repository's `uv.lock`, the ones of a development environment made with `uv sync`. It adds the `deploy` dependency group (gunicorn), the `taxii-client` group (misp-cabby), and the database driver of the configuration: PyMySQL for `mysql+pymysql`, psycopg2 for `postgresql`. `--no-client` leaves misp-cabby out (set `TAXII_CLIENT=curl`), and `--force` recreates the environment from scratch.
 
 The server runs the code of the checkout as `setup-env.sh` last installed it, not the checkout itself: after a `git pull`, run `./opentaxii-ctl.py install`, or `./setup-env.sh` then `./opentaxii-ctl.py restart`.
 
-`setup-env.sh` never changes `uv.lock`. To update a dependency, or misp-cabby to the latest commit of its branch, run `uv lock --upgrade-package NAME` in a checkout (it needs pypi.org and github.com) and commit `uv.lock`. `pyproject.toml` lists the dependencies and the groups.
+`setup-env.sh` never changes `uv.lock`. To update a dependency, run `uv lock --upgrade-package NAME` in a checkout (it needs pypi.org and github.com) and commit `uv.lock`. `pyproject.toml` lists the dependencies and the groups.
 
 When `venv/` exists, `opentaxii-ctl.py` restarts itself with its Python, and `opentaxii-ctl.sh` runs its Python helpers with it. Both make their TAXII requests with its misp-cabby. Without it, they run with the system `python3` and only make requests with curl.
 
@@ -99,8 +99,6 @@ curl makes the requests itself:
 - with `--curl` on the command line, or `TAXII_CLIENT=curl` in the config;
 - for `http://` URLs, which misp-cabby refuses;
 - for `/management/health`, which isn't a TAXII resource.
-
-The misp-cabby of `setup-env.sh` comes from a branch that supports Python 3.11 to 3.15 (its 1.0.0 release on PyPI: 3.11 or 3.12).
 
 When `LOCAL_COLLECTION_ID` is set, `install` and `setup` create the collection with that exact ID. The URL then stays the same after a purge and reinstall, so MISP and other clients don't need reconfiguring. OpenTAXII's own CLI can only create collections with random IDs.
 

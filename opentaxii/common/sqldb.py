@@ -1,15 +1,12 @@
 from typing import ClassVar, Type
 
-from opentaxii.sqldb_helper import SQLAlchemyDB
+from sqlalchemy.orm import DeclarativeBase
 
-try:
-    from sqlalchemy.orm import DeclarativeMeta  # type: ignore[attr-defined]
-except ImportError:
-    from sqlalchemy.ext.declarative import DeclarativeMeta
+from opentaxii.sqldb_helper import SQLAlchemyDB
 
 
 class BaseSQLDatabaseAPI:
-    BASEMODEL: ClassVar[Type[DeclarativeMeta]]
+    BASEMODEL: ClassVar[Type[DeclarativeBase]]
 
     def __init__(self, db_connection, create_tables=False, **engine_parameters):
         super().__init__()

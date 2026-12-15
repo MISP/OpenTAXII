@@ -57,24 +57,22 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
 
     def get_services(self, collection_id=None):
         if collection_id:
-            collection = self.db.session.query(DataCollection).get(collection_id)
+            collection = self.db.session.get(DataCollection, collection_id)
             services = collection.services
         else:
             services = self.db.session.query(Service).all()
         return [conv.to_service_entity(s) for s in services]
 
     def get_service(self, service_id):
-        return conv.to_service_entity(self.db.session.query(Service).get(service_id))
+        return conv.to_service_entity(self.db.session.get(Service, service_id))
 
     def update_service(self, obj):
-        service = self.db.session.query(Service).get(obj.id) if obj.id else None
+        service = self.db.session.get(Service, obj.id) if obj.id else None
         if service:
             service.type = obj.type
             service.properties = obj.properties
         else:
-            service = Service(  # type: ignore[misc]
-                id=obj.id, type=obj.type, properties=obj.properties
-            )
+            service = Service(id=obj.id, type=obj.type, properties=obj.properties)
         self.db.session.add(service)
         self.db.session.commit()
         return conv.to_service_entity(service)
@@ -84,7 +82,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
 
     def get_collections(self, service_id=None):
         if service_id:
-            service = self.db.session.query(Service).get(service_id)
+            service = self.db.session.get(Service, service_id)
             collections = service.collections
         else:
             collections = self.db.session.query(DataCollection).all()
@@ -110,7 +108,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
 
     def update_collection(self, entity):
         _bindings = conv.serialize_content_bindings(entity.supported_content)
-        collection = self.db.session.query(DataCollection).get(entity.id)
+        collection = self.db.session.get(DataCollection, entity.id)
         if not collection:
             raise ValueError("DataCollection with id {} is not found".format(entity.id))
         collection.name = entity.name
@@ -132,7 +130,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
         self.db.session.commit()
 
     def delete_service(self, service_id):
-        service = self.db.session.query(Service).get(service_id)
+        service = self.db.session.get(Service, service_id)
         self.db.session.delete(service)
         self.db.session.commit()
 
@@ -236,7 +234,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
         return conv.to_collection_entity(collection)
 
     def set_collection_services(self, collection_id, service_ids):
-        collection = self.db.session.query(DataCollection).get(collection_id)
+        collection = self.db.session.get(DataCollection, collection_id)
         if not collection:
             raise ValueError(
                 "Collection with id {} does not exist".format(collection_id)
@@ -370,15 +368,15 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
         return conv.to_result_set_entity(result_set)
 
     def get_result_set(self, result_set_id):
-        result_set = self.db.session.query(ResultSet).get(result_set_id)
+        result_set = self.db.session.get(ResultSet, result_set_id)
         return conv.to_result_set_entity(result_set)
 
     def get_subscription(self, subscription_id):
-        s = self.db.session.query(Subscription).get(subscription_id)
+        s = self.db.session.get(Subscription, subscription_id)
         return conv.to_subscription_entity(s)
 
     def get_subscriptions(self, service_id):
-        service = self.db.session.query(Service).get(service_id)
+        service = self.db.session.get(Service, service_id)
         return [conv.to_subscription_entity(s) for s in service.subscriptions]
 
     def update_subscription(self, entity):
@@ -394,7 +392,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
             params = {}
 
         subscription = (
-            self.db.session.query(Subscription).get(entity.subscription_id)
+            self.db.session.get(Subscription, entity.subscription_id)
             if entity.subscription_id
             else None
         )
@@ -445,7 +443,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
 
         content_blocks_query = (
             self.db.session.query(ContentBlock.id)
-            .join(DataCollection.content_blocks)  # type: ignore[attr-defined]
+            .join(DataCollection.content_blocks)
             .filter(DataCollection.id == collection.id)
             .filter(ContentBlock.timestamp_label > start_time)
         )
@@ -458,7 +456,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIPersistenceAPI):
         inbox_messages_query = (
             self.db.session.query(InboxMessage.id)
             .join(ContentBlock, ContentBlock.inbox_message_id == InboxMessage.id)
-            .filter(ContentBlock.id.in_(content_blocks_query.subquery()))
+            .filter(ContentBlock.id.in_(content_blocks_query.subquery().select()))
         )
 
         if with_messages:
@@ -832,12 +830,12 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     sqlalchemy.select(
                         func.min(VersionSTIXObject.version).label("min_version"),
                     )
-                    .where(  # type: ignore[call-arg]
+                    .where(
                         VersionSTIXObject.collection_id == collection_id,
                         VersionSTIXObject.id == taxii2models.STIXObject.id,
                     )
                     .group_by(VersionSTIXObject.id)
-                    .scalar_subquery()  # type: ignore[attr-defined]
+                    .scalar_subquery()
                     .correlate(taxii2models.STIXObject)
                 )
                 version_filters.append(
@@ -850,12 +848,12 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
                     sqlalchemy.select(
                         func.max(VersionSTIXObject.version).label("max_version")
                     )
-                    .where(  # type: ignore[call-arg]
+                    .where(
                         VersionSTIXObject.collection_id == collection_id,
                         VersionSTIXObject.id == taxii2models.STIXObject.id,
                     )
                     .group_by(VersionSTIXObject.id)
-                    .scalar_subquery()  # type: ignore[attr-defined]
+                    .scalar_subquery()
                     .correlate(taxii2models.STIXObject)
                 )
                 version_filters.append(
