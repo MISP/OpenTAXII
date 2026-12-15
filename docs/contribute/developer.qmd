@@ -111,6 +111,29 @@ Quarto writes the HTML, PDF, and EPUB to `docs/_book/`. Run `quarto preview docs
 
 GitHub Actions builds the book for pull requests and publishes it to [GitHub Pages](https://misp.github.io/OpenTAXII/) from `master`.
 
+## Publishing a release to PyPI
+
+The **Publish to PyPI** workflow builds the wheel and source archive for pull requests and pushes to `master`, and checks them with `twine check --strict`. It uploads them to PyPI only when a GitHub release is published.
+
+Before the first release, a PyPI maintainer registers a GitHub pending publisher on the [PyPI publishing page](https://pypi.org/manage/account/publishing/). Once the project exists, its **Publishing** settings hold the same values.
+
+| PyPI field | Value |
+|---|---|
+| PyPI project name | `misp-opentaxii` |
+| Owner | `MISP` |
+| Repository name | `OpenTAXII` |
+| Workflow filename | `publish.yml` |
+| Environment name | `pypi` |
+
+To publish a release:
+
+1. Check that each dependency minimum in `pyproject.toml` is still the latest release. If one isn't, raise it and run `uv lock`. lxml on PyPy is the exception: it stays at the version its comment in `pyproject.toml` gives.
+2. Set the new version in `opentaxii/_version.py`.
+3. Regenerate `CHANGES.md` from the commit messages with [gitchangelog](https://github.com/vaab/gitchangelog), then change its `%%version%% (unreleased)` heading to the version and the release date, for example `## 1.2.0 (YYYY-MM-DD)`.
+4. Commit these changes on `master` and wait for CI to pass.
+5. Publish a [GitHub release](https://github.com/MISP/OpenTAXII/releases/new) for that commit, with the version as its tag, for example `1.2.0`.
+6. Follow the **Publish to PyPI** workflow. It checks that the tag matches the built version, installs the wheel in an empty environment with its dependencies from PyPI, imports `opentaxii` and runs `opentaxii-sync-data --help`. It then uploads the wheel and source archive with PyPI trusted publishing, in the `pypi` environment. Both files appear on the [misp-opentaxii project page](https://pypi.org/project/misp-opentaxii/).
+
 ### Next steps
 
 Continue to [License](../license.qmd).
