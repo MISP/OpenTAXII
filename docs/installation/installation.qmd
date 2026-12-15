@@ -4,20 +4,7 @@ title: "Installation"
 
 ## Install with uv {#install-with-uv}
 
-Follow the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/) to install uv. From the root of an OpenTAXII source checkout, run the following commands to install OpenTAXII and start the development server.
-
-``` sh
-uv sync --no-dev
-uv run opentaxii-run-dev
-```
-
-uv stores the environment in `.venv`, with the dependency versions locked in `uv.lock`, and downloads a Python (3.11 or later) if it needs to. `--no-dev` leaves out the development tools. The development server uses SQLite and listens on port 9000. In another terminal, check that the server is responding.
-
-``` sh
-curl --fail http://localhost:9000/management/health
-```
-
-Once the first `misp-opentaxii` release is on PyPI, run these commands from the directory where you want to keep its virtual environment.
+Follow the [uv installation guide](https://docs.astral.sh/uv/getting-started/installation/) to install uv. From the directory where you want to keep OpenTAXII's virtual environment, run the following commands to install `misp-opentaxii` from PyPI and start the development server. [misp-opentaxii on PyPI](https://pypi.org/project/misp-opentaxii/)
 
 ``` sh
 uv venv --python 3.11
@@ -25,11 +12,24 @@ uv pip install misp-opentaxii
 uv run --no-project opentaxii-run-dev
 ```
 
-For an editable installation and the test suite, see [Contributing and developing](../contribute/developer.qmd).
+uv downloads the Python if it isn't installed. The development server uses SQLite and listens on port 9000. In another terminal, check that the server is responding.
+
+``` sh
+curl --fail http://localhost:9000/management/health
+```
+
+To run OpenTAXII from a source checkout instead, run these commands from its root. uv stores the environment in `.venv`, with the dependency versions locked in `uv.lock`, and `--no-dev` leaves out the development tools.
+
+``` sh
+uv sync --no-dev
+uv run opentaxii-run-dev
+```
+
+For the development environment, with an editable installation and the test suite, see [Set up a development environment](../contribute/developer.qmd#set-up-a-development-environment).
 
 ## Install Python
 
-OpenTAXII works with Python versions \>=3.11. You can download Python [here](http://www.python.org/download/) or install it with your operating system's package manager.
+OpenTAXII supports Python 3.11 to 3.15, on CPython and PyPy. You can download Python [here](http://www.python.org/download/) or install it with your operating system's package manager.
 
 You can verify that Python is installed by typing `python` or `python3` in your shell. You should see something like:
 
@@ -53,7 +53,7 @@ Activate this environment:
     $ . venv/bin/activate
     (venv) $
 
-Install the published distribution with `pip`. Use the source installation below until the first PyPI release is available. [misp-opentaxii on PyPI](https://pypi.org/project/misp-opentaxii/)
+Install the published distribution with `pip`. [misp-opentaxii on PyPI](https://pypi.org/project/misp-opentaxii/)
 
     (venv) $ python -m pip install misp-opentaxii
 

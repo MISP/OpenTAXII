@@ -4,7 +4,7 @@ title: "Sending requests to services"
 
 ## TAXII 1
 
-Install `misp-cabby` in a fresh virtual environment with Python 3.11 or 3.12 to use its TAXII CLI tools. [misp-cabby on PyPI](https://pypi.org/project/misp-cabby/)
+Install `misp-cabby` in a fresh virtual environment with Python 3.11 to 3.15 to use its TAXII CLI tools. [misp-cabby on PyPI](https://pypi.org/project/misp-cabby/)
 
     (venv) $ python -m pip install misp-cabby
 
