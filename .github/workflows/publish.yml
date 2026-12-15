@@ -1,14 +1,16 @@
 name: Publish to PyPI
 
+# Pull requests and pushes to master only build and check the distributions.
+# Publishing a GitHub release also uploads them to PyPI.
 on:
   push:
-    tags:
-      - '[0-9]+.[0-9]+.[0-9]+[ab]?[0-9]?'
     branches:
       - master
   pull_request:
     branches:
       - 'master'
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -18,30 +20,33 @@ jobs:
     name: Build Python distributions
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
         persist-credentials: false
-    - name: Set up Python
-      uses: actions/setup-python@v5
+    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
-        python-version: "3.12"
-    - name: Install packaging tools
-      run: python -m pip install build twine
+        version: '0.13.15'
     - name: Build the wheel and source archive
-      run: python -m build
+      run: uv build --python 3.12
     - name: Check distributions
-      run: python -m twine check --strict dist/*
-    - name: Check the release tag
-      if: startsWith(github.ref, 'refs/tags/')
+      run: uvx --python 3.12 twine check --strict dist/*
+    - name: Check that the release tag matches the built distribution
+      if: github.event_name == 'release'
       env:
-        RELEASE_TAG: ${{ github.ref_name }}
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
       run: |
-        if [[ ! -f "dist/misp_opentaxii-${RELEASE_TAG}.tar.gz" ]]; then
+        if [[ ! -f "dist/misp_opentaxii-${RELEASE_TAG#v}.tar.gz" ]]; then
           echo "::error::Release tag must match the version in opentaxii/_version.py."
           exit 1
         fi
+    # python -I: import opentaxii from the wheel, not from the checkout.
+    - name: Verify the release wheel installs with dependencies from PyPI
+      if: github.event_name == 'release'
+      run: |
+        uv run --isolated --no-project --python 3.12 --default-index https://pypi.org/simple --with ./dist/*.whl python -I -c 'import opentaxii; print(opentaxii.__version__)'
+        uv run --isolated --no-project --python 3.12 --default-index https://pypi.org/simple --with ./dist/*.whl opentaxii-sync-data --help
     - name: Upload release distributions
-      if: startsWith(github.ref, 'refs/tags/')
+      if: github.event_name == 'release'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: distributions
@@ -50,7 +55,7 @@ jobs:
 
   publish-package:
     name: Publish to PyPI
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'release'
     needs: build-package
     runs-on: ubuntu-latest
     environment:
