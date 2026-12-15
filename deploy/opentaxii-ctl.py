@@ -10,13 +10,14 @@ prints the step and the command that failed, and a hint when the cause is
 recognised. "opentaxii-ctl.py report" bundles logs and diagnostics with
 secrets redacted.
 
-Standard library only, Python 3.10 or later. setup-env.sh sets up its Python
-environment, venv/ next to this script: the script runs with its Python when
-it exists. The same file also runs as two helpers, which the script starts
-itself:
-- "_client": TAXII 2.1 requests made with misp-cabby, in that environment;
+Standard library only, Python 3.11 or later. setup-env.sh sets up the one
+Python environment of the server and the script, INSTALL_DIR/venv, with uv;
+venv/ next to this script links to it, and the script runs with its Python
+when it exists. The same file also runs as two helpers, which the script
+starts itself, both with that environment:
+- "_client": TAXII 2.1 requests made with misp-cabby;
 - "_server": account, API root and collection changes made with OpenTAXII,
-  in the server virtualenv, as the service user.
+  as the service user.
 
 Adding a command: write a cmd_NAME method of Ctl (dashes in NAME become
 underscores) and add its parser to build_parser(), which also writes the
@@ -53,14 +54,16 @@ import typing
 import urllib.parse
 import uuid
 
-if sys.version_info < (3, 10):
-    sys.exit("opentaxii-ctl needs Python 3.10 or later")
-
 CTL_VERSION = "0.1.0"
-# The Python environment next to the script, made by setup-env.sh: its Python
-# runs the script, and its misp-cabby makes the TAXII requests ("_client").
+# The link next to the script to the Python environment setup-env.sh makes
+# (INSTALL_DIR/venv): its Python runs the script, and its misp-cabby makes the
+# TAXII requests ("_client").
 ENV_NAME = "venv"
 SETUP_ENV = "setup-env.sh"
+# The packages of a Python environment, for "report": the environments of uv
+# have no pip.
+LIST_PACKAGES = ("import sys, importlib.metadata as m; print(sys.executable, 'Python', sys.version.split()[0]); "
+                 "print(*sorted(f\"{d.metadata['Name']} {d.version}\" for d in m.distributions()), sep='\\n')")
 TAXII_MT = "application/taxii+json;version=2.1"
 GENERATOR = "opentaxii-ctl.py"
 POSITIVE = re.compile(r"[1-9][0-9]*")
@@ -402,7 +405,9 @@ class Refused:
         if not self.path or key in self.entries:
             return
         self.entries[key] = clean(message)
-        with open(self.path, "a") as stream:
+        # An id may hold characters UTF-8 cannot encode: a JSON escape like
+        # \ud800 decodes to a lone surrogate.
+        with open(self.path, "a", errors="backslashreplace") as stream:
             stream.write("\t".join(key + (self.entries[key],)) + "\n")
 
     def record(self, objects, status):
@@ -420,7 +425,7 @@ class Refused:
             return 0
         for key in gone:
             del self.entries[key]
-        with open(self.path + ".tmp", "w") as stream:
+        with open(self.path + ".tmp", "w", errors="backslashreplace") as stream:
             for key, message in self.entries.items():
                 stream.write("\t".join(key + (message,)) + "\n")
         os.replace(self.path + ".tmp", self.path)
@@ -549,9 +554,7 @@ class PullOptions:
         --limit. Raises UsageError."""
         options = cls(
             limit=page_limit if args.limit is None else args.limit,
-            # A token copied from a request URL is percent-encoded (= as %3D):
-            # decode it, or the request would encode it a second time.
-            next=urllib.parse.unquote(args.next or ""),
+            next=decode_token(args.next or ""),
             match=list(args.match),
             strict=args.strict,
             full=getattr(args, "full", False),
@@ -590,11 +593,13 @@ class PullOptions:
             filters.setdefault(field, []).append(value)
         return filters
 
-    def query(self, token):
-        """NAME=VALUE parameters of the request for the page after TOKEN."""
+    def query(self, token, limit=None):
+        """NAME=VALUE parameters of the request for the page after TOKEN, with
+        LIMIT objects instead of --limit when given (a page retry)."""
         query = []
-        if self.limit:
-            query.append(f"limit={self.limit}")
+        limit = limit or self.limit
+        if limit:
+            query.append(f"limit={limit}")
         if self.added_after:
             query.append(f"added_after={self.added_after}")
         for match in self.match:
@@ -652,16 +657,55 @@ class TransferJob:
         return cls(**data)
 
 
-# A page with no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, is asked
-# for again (same 'next' token, same limit) after PAGE_RETRY_PAUSE seconds, up
-# to PAGE_RETRIES times. Such timeouts come and go: a request the server lost,
-# or a kept-alive connection a firewall dropped.
-PAGE_RETRIES = 3
-PAGE_RETRY_PAUSE = 30
+# A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
+# proxy, is asked for again (same 'next' token) up to PAGE_RETRIES times. These
+# failures come and go: a server failing for a moment or restarting, a page
+# the server was too slow to load, or a kept-alive connection a firewall
+# dropped. The pause (seconds) before each retry depends on the failure:
+# - HTTP 502 and 503, the server is down: SERVER_DOWN_PAUSES, about 15 minutes
+#   in all, time for the server to restart;
+# - HTTP 504 and no answer in time, the page was too slow: SLOW_PAGE_PAUSES.
+#   The failed request itself waited minutes, so the retry can follow at once.
+# Each retry also asks for 20% fewer objects (retry_limit), in case the page
+# was too slow to load; the next page goes back to the full limit.
+PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
+SERVER_DOWN_PAUSES = (30, 60, 120, 240, 480)
+SLOW_PAGE_PAUSES = (0, 2, 4, 8, 16)
+PAGE_RETRIES = len(SERVER_DOWN_PAUSES)
 
 
-def page_retry_warning(number, source, why, retry):
-    return f"page {number}: {why} from {source}: asking again in {PAGE_RETRY_PAUSE}s ({retry}/{PAGE_RETRIES})"
+def proxy_retry(code):
+    """retry_reason for a page answered with HTTP CODE, in PROXY_ERRORS."""
+    return f"HTTP {code} ({PROXY_ERRORS[code]})", SLOW_PAGE_PAUSES if code == 504 else SERVER_DOWN_PAUSES
+
+
+def retry_limit(limit, retry):
+    """The page size for RETRY (0: first try) of a page of LIMIT objects: LIMIT
+    less 20% of it (rounded up) per retry, never under 10% of it (rounded up,
+    so at least 1): 100 gives 80, 60, 40, 20, 10. LIMIT as given (int or
+    str); "" or None (the server's default) stays as is."""
+    if not limit:
+        return limit
+    limit = int(limit)
+    return max((limit + 9) // 10, limit - retry * ((limit + 4) // 5))
+
+
+def page_retry_warning(number, source, why, retry, limit, pause):
+    """RETRY: 1 for the first time the page is asked for again, with LIMIT
+    objects (retry_limit), after PAUSE seconds."""
+    when = f"in {pause}s" if pause else "now"
+    smaller = f" with limit {limit}" if limit else ""
+    return f"page {number}: {why} from {source}: asking again {when}{smaller} ({retry}/{PAGE_RETRIES})"
+
+
+def decode_token(token):
+    """TOKEN without percent-encoding. A token copied from a request URL has
+    = as %3D, or as %253D when that URL already held an encoded token: the
+    request would encode it once more. OpenTAXII and OpenCTI send base64
+    tokens, which never hold %."""
+    while (decoded := urllib.parse.unquote(token)) != token:
+        token = decoded
+    return token
 
 
 def resume_next(token):
@@ -848,7 +892,7 @@ def run_transfer(job, endpoint, stats, report):
 
 # ---------------------------------------------------------------------------
 # "_client" helper: TAXII 2.1 requests made with misp-cabby (cabby.client21),
-# run with the client virtualenv.
+# run with the Python environment of setup-env.sh.
 #
 #   _client CONFIG get PROFILE KIND ROOT_URL [COLLECTION_ID]
 #       One resource as JSON on stdout. PROFILE: a side of CONFIG (local,
@@ -962,14 +1006,15 @@ class ClientHelper:
         self.events.detail(f"cabby: {request.method} {url} -> HTTP {response.status_code} "
                            f"in {secs(response.elapsed.total_seconds())} ({human_size(self.last['size'])})")
 
-    def timed_out(self, exc):
-        """How EXC says the server did not answer in time (PAGE_RETRIES), or ""."""
+    def retry_reason(self, exc):
+        """What makes EXC a failure worth asking again for, and the pauses
+        before the retries (SERVER_DOWN_PAUSES or SLOW_PAGE_PAUSES); "" if not."""
         if isinstance(exc, self.read_timeout):
-            return f"no answer within {self.config['timeout']}s"
+            return f"no answer within {self.config['timeout']}s", SLOW_PAGE_PAUSES
         response = getattr(exc, "response", None)
-        if isinstance(exc, self.http_error) and response is not None and response.status_code == 504:
-            return "HTTP 504 (gateway timeout)"
-        return ""
+        if isinstance(exc, self.http_error) and response is not None and response.status_code in PROXY_ERRORS:
+            return proxy_retry(response.status_code)
+        return "", ()
 
     def drop_connections(self):
         """Close the kept-alive connections: the next requests open new ones."""
@@ -1071,11 +1116,13 @@ class CabbyCollection:
     def fail(self, exc, what, method="POST", url=None):
         self.helper.fail(exc, self.ref.side, what, method, url or self.ref.url + "objects/", self.ref.url)
 
-    def object_pages(self, options, token):
-        """misp-cabby's pages, from the page of TOKEN on."""
+    def object_pages(self, options, token, limit=None):
+        """misp-cabby's pages, from the page of TOKEN on, with LIMIT objects
+        each instead of --limit when given (a page retry)."""
+        limit = limit or options.limit
         return self.root.object_pages(
             self.ref.collection_id,
-            limit=int(options.limit) if options.limit else None,
+            limit=int(limit) if limit else None,
             match=options.filters() or None,
             next_token=token or None,
             # The script passes --added-after normalised by format_stamp: the
@@ -1095,22 +1142,29 @@ class CabbyCollection:
             except StopIteration:
                 return
             except self.helper.failures as exc:
-                why = self.helper.timed_out(exc)
+                why, pauses = self.helper.retry_reason(exc)
                 # Without a 'next' token, only the first page can be asked for again.
                 if why and retries < PAGE_RETRIES and (token or not number):
                     retries += 1
-                    report.warn(page_retry_warning(number + 1, self.name, why, retries))
-                    time.sleep(PAGE_RETRY_PAUSE)
+                    limit = retry_limit(options.limit, retries)
+                    pause = pauses[retries - 1]
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit, pause))
+                    time.sleep(pause)
                     # On new connections: the timeout may come from a dead kept-alive one.
                     self.helper.drop_connections()
-                    pages = self.object_pages(options, token)
+                    pages = self.object_pages(options, token, limit)
                     continue
                 self.fail(exc, f"page {number + 1}: read from {self.name}", "GET")
             number += 1
-            retries = 0
             last = self.helper.last
             headers = last.get("headers") or {}
             more, token = bool(page.get("more")), page.get("next") or ""
+            if retries and more and token:
+                # misp-cabby keeps the retry's smaller limit for the pages after:
+                # go on from this page's token with the full limit. (A server
+                # paging without 'next' keeps it: only its first page is retried.)
+                pages = self.object_pages(options, token)
+            retries = 0
             yield Page(page.get("objects") or [], more, token, time.monotonic() - started, last.get("size", 0),
                        headers.get("X-TAXII-Date-Added-Last") or "", headers.get("Date") or "")
             if more and not token and not warned:
@@ -1159,7 +1213,7 @@ def client_main(argv):
 
 
 # ---------------------------------------------------------------------------
-# "_server" helper: runs with the OpenTAXII virtualenv as the service user,
+# "_server" helper: runs with the Python environment as the service user,
 # with OPENTAXII_CONFIG set. Reads the password from OTCTL_PASSWORD.
 # ---------------------------------------------------------------------------
 
@@ -1322,10 +1376,6 @@ def server_main(argv):
 # ---------------------------------------------------------------------------
 
 CONFIG_DEFAULTS = {
-    "OPENTAXII_VERSION": "1.0.0",
-    "OPENTAXII_PACKAGE": "",
-    "GUNICORN_PACKAGE": "gunicorn>=23.0.0",
-    "EXTRA_PIP_PACKAGES": "",
     "TAXII_CLIENT": "cabby",
     "INSTALL_DIR": "/opt/opentaxii",
     "CONF_DIR": "/etc/opentaxii",
@@ -1379,6 +1429,9 @@ CONFIG_DEFAULTS = {
     "LOG_KEEP": "50",
     "BACKUP_DIR": "/root",
 }
+# Settings of earlier versions, ignored: setup-env.sh installs OpenTAXII from
+# the checkout, with the versions of its uv.lock.
+OBSOLETE_KEYS = ("OPENTAXII_VERSION", "OPENTAXII_PACKAGE", "GUNICORN_PACKAGE", "EXTRA_PIP_PACKAGES")
 SECRET_KEYS = ("AUTH_SECRET", "LOCAL_PASSWORD", "REMOTE_TOKEN", "REMOTE_PASSWORD")
 YES_NO_KEYS = ("TLS", "PUBLIC_DISCOVERY", "LOCAL_ROOT_PUBLIC", "LOCAL_COLLECTION_PUBLIC",
                "LOCAL_COLLECTION_PUBLIC_WRITE", "REMOTE_INSECURE", "SKIP_REFUSED")
@@ -1569,15 +1622,8 @@ class Config:
         names = parse_config(text, values)
         return cls(values, path), [name for name in names if name not in CONFIG_DEFAULTS]
 
-    def derive(self, script_dir):
+    def derive(self):
         """Fill in what the file leaves to the script."""
-        version = self.OPENTAXII_VERSION
-        self.OPENTAXII_PACKAGE = self.OPENTAXII_PACKAGE or (
-            f"https://github.com/MISP/OpenTAXII/releases/download/{version}/"
-            f"misp_opentaxii-{version}-py3-none-any.whl")
-        package = self.OPENTAXII_PACKAGE
-        if "://" not in package and not package.startswith("/") and package.endswith(".whl"):
-            self.OPENTAXII_PACKAGE = os.path.join(script_dir, package)
         self.VENV = f"{self.INSTALL_DIR}/venv"
         self.SERVER_YML = f"{self.CONF_DIR}/opentaxii.yml"
         self.UNIT_FILE = f"/etc/systemd/system/{self.SERVICE_NAME}.service"
@@ -2098,31 +2144,36 @@ class CurlCollection:
         self.name = side.name
         self.url = f"{side.collection_url}objects/"
 
-    def timed_out(self, result):
-        """How RESULT says the server did not answer in time (PAGE_RETRIES), or ""."""
-        if result.code == 504:
-            return "HTTP 504 (gateway timeout)"
+    def retry_reason(self, result):
+        """What makes RESULT a failure worth asking again for, and the pauses
+        before the retries (SERVER_DOWN_PAUSES or SLOW_PAGE_PAUSES); "" if not."""
+        if result.code in PROXY_ERRORS:
+            return proxy_retry(result.code)
         if not result.answered and "Operation timed out" in result.error:
-            return f"no answer within {self.ctl.cfg.HTTP_TIMEOUT}s"
-        return ""
+            return f"no answer within {self.ctl.cfg.HTTP_TIMEOUT}s", SLOW_PAGE_PAUSES
+        return "", ()
 
     def pages(self, options, report):
         ctl, side = self.ctl, self.side
         token = options.next
         number = retries = 0
+        limit = options.limit
         while True:
-            result = ctl.http(side, "GET", self.url, query=options.query(token))
+            result = ctl.http(side, "GET", self.url, query=options.query(token, limit))
             if result.code != 200:
-                why = self.timed_out(result)
+                why, pauses = self.retry_reason(result)
                 if why and retries < PAGE_RETRIES:
                     retries += 1
-                    report.warn(page_retry_warning(number + 1, self.name, why, retries))
-                    time.sleep(PAGE_RETRY_PAUSE)
+                    limit = retry_limit(options.limit, retries)
+                    pause = pauses[retries - 1]
+                    report.warn(page_retry_warning(number + 1, self.name, why, retries, limit, pause))
+                    time.sleep(pause)
                     continue
                 ctl.http_fail(side, f"page {number + 1}: pull from {side}")
                 raise SystemExit(1)
             number += 1
             retries = 0
+            limit = options.limit
             try:
                 objects, more, new_token = parse_page(ctl.body)
             except TaxiiError as error:
@@ -3190,9 +3241,6 @@ class Installation:
                 self.warn(f"system: {name}: only Debian and Ubuntu are tested (apt-get is used)")
         if not shutil.which("apt-get"):
             self.die("apt-get not found", "install python3-venv, curl, openssl and ca-certificates by hand, then rerun")
-        if self.client_mode == "cabby":
-            self.need_client()
-            self.ok(f"TAXII client: misp-cabby {self.client_ok} in {self.env_dir}")
 
         listeners = output_of("ss", "-Hltnp", f"sport = :{cfg.LISTEN_PORT}")
         if listeners:
@@ -3212,31 +3260,27 @@ class Installation:
         os.makedirs(parent, exist_ok=True)
         available = shutil.disk_usage(parent).free // 1048576
         if available < 300:
-            self.warn(f"only {available} MB free under {parent}: the virtualenv needs about 150 MB")
+            self.warn(f"only {available} MB free under {parent}: the Python environment needs about 200 MB")
         else:
             self.ok(f"disk: {available} MB free under {parent}")
 
-        package = cfg.OPENTAXII_PACKAGE
-        if "://" in package:
-            error = self.curl_error("-sSfL", "--range", "0-0", "-o", "/dev/null", "--max-time", "30", package)
-            if error is None:
-                self.ok(f"package reachable: {package}")
-            else:
-                self.die(f"cannot download {package}: {error}",
-                         "no internet access? Set https_proxy, or put the .whl next to the script and set "
-                         "OPENTAXII_PACKAGE to its file name")
-        elif not os.path.isfile(package):
-            self.die(f"OPENTAXII_PACKAGE file not found: {package}")
-        else:
-            self.ok(f"package file: {package}")
+        # setup-env.sh installs OpenTAXII from the checkout holding the script.
+        checkout = os.path.dirname(self.script_dir)
+        if not os.path.isfile(self.setup_env) or not os.path.isfile(f"{checkout}/pyproject.toml"):
+            self.die(f"{self.script_dir} is not the deploy directory of an OpenTAXII checkout",
+                     "run the script from a checkout of the OpenTAXII repository: setup-env.sh installs OpenTAXII "
+                     "from it")
+        if not os.path.isfile(f"{checkout}/uv.lock"):
+            self.die(f"{checkout}/uv.lock not found",
+                     "run 'uv lock' in a checkout with access to pypi.org and github.com, and commit uv.lock")
+        self.ok(f"OpenTAXII checkout: {checkout}")
         error = self.curl_error("-sSf", "-o", "/dev/null", "--max-time", "30", "https://pypi.org/simple/pip/")
         if error is None:
             self.ok("PyPI reachable (dependencies)")
         elif os.access(f"{cfg.VENV}/bin/python", os.X_OK):
             self.warn(f"PyPI not reachable: {error} - fine if nothing new must be installed")
         else:
-            self.die(f"PyPI not reachable: {error}",
-                     "pip downloads the dependencies from pypi.org: set https_proxy or PIP_INDEX_URL")
+            self.die(f"PyPI not reachable: {error}", "uv downloads the dependencies from pypi.org: set https_proxy")
 
     def install_packages(self):
         self.step("system packages")
@@ -3271,38 +3315,32 @@ class Installation:
         self.ok(f"{cfg.INSTALL_DIR}, {cfg.CONF_DIR} and {cfg.DATA_DIR} ready")
 
     def install_venv(self, force):
+        """The one Python environment of the server and the script, made by
+        setup-env.sh: OpenTAXII from this checkout, with the versions of its
+        uv.lock."""
         cfg = self.cfg
-        packages = [cfg.OPENTAXII_PACKAGE, cfg.GUNICORN_PACKAGE]
-        python, pip = f"{cfg.VENV}/bin/python", f"{cfg.VENV}/bin/pip"
+        python = f"{cfg.VENV}/bin/python"
         self.step("python environment")
-        system_python = self.python_version("python3")
-        venv_python = ""
-        if os.access(python, os.X_OK):
-            venv_python = output_of(python, "-c", 'import sys; print("%d.%d.%d" % sys.version_info[:3])') or "broken"
-            if venv_python.rsplit(".", 1)[0] != system_python.rsplit(".", 1)[0]:
-                self.warn(f"{cfg.VENV} uses Python {venv_python}, the system has {system_python}: recreating it")
-                self.safe_rm(cfg.VENV)
-        if not os.access(python, os.X_OK):
-            self.run(f"create virtualenv {cfg.VENV} (Python {system_python})", "python3", "-m", "venv", cfg.VENV)
-        else:
-            self.ok(f"virtualenv {cfg.VENV} exists (Python {venv_python})")
-        self.run("upgrade pip", pip, "install", "--disable-pip-version-check", "-q", "-U", "pip")
-        if "mysql+pymysql" in cfg.databases:
-            packages.append("PyMySQL")
-        if "postgresql" in cfg.databases:
-            packages.append("psycopg2-binary")
-        packages += cfg.EXTRA_PIP_PACKAGES.split()
-        names = " ".join(package.rsplit("/", 1)[-1] for package in packages)
-        self.run(f"pip install {names}", pip, "install", "--disable-pip-version-check", "-q", *packages)
+        args = ["--env", cfg.VENV, "--config", self.config_path]
         if force:
-            self.run(f"reinstall {os.path.basename(cfg.OPENTAXII_PACKAGE)} (--force)", pip, "install",
-                     "--disable-pip-version-check", "-q", "--force-reinstall", "--no-deps", cfg.OPENTAXII_PACKAGE)
-        versions = self.must_output(
-            python, "-c", 'from importlib.metadata import version as v; print(v("misp-opentaxii"), v("gunicorn"))')
-        opentaxii, gunicorn = read_fields(versions, 2)
-        self.ok(f"installed misp-opentaxii {opentaxii}, gunicorn {gunicorn}")
-        if opentaxii != cfg.OPENTAXII_VERSION:
-            self.warn(f"OPENTAXII_VERSION is {cfg.OPENTAXII_VERSION} but misp-opentaxii {opentaxii} is installed")
+            args.append("--force")
+        if cfg.TAXII_CLIENT == "curl":
+            args.append("--no-client")
+        self.run(f"{SETUP_ENV} {shlex.join(args)}", "/bin/sh", self.setup_env, *args)
+        modules = ["opentaxii", "gunicorn"]
+        if "mysql+pymysql" in cfg.databases:
+            modules.append("pymysql")
+        if "postgresql" in cfg.databases:
+            modules.append("psycopg2")
+        self.must_output(python, "-c", f"import {', '.join(modules)}")
+        versions = self.must_output(python, "-c", "import sys; from importlib.metadata import version as v; "
+                                    'print(v("misp-opentaxii"), v("stix2"), v("gunicorn"), '
+                                    '"%d.%d.%d" % sys.version_info[:3])')
+        opentaxii, stix2, gunicorn, version = read_fields(versions, 4)
+        self.ok(f"{cfg.VENV}: Python {version}, misp-opentaxii {opentaxii}, stix2 {stix2}, gunicorn {gunicorn}")
+        if cfg.TAXII_CLIENT == "cabby":
+            self.need_client()
+            self.ok(f"TAXII client: misp-cabby {self.client_ok} in {self.env_dir}")
 
     def install_tls(self):
         cfg = self.cfg
@@ -3809,9 +3847,11 @@ class Service:
         python = f"{cfg.VENV}/bin/python"
         if os.access(python, os.X_OK):
             versions = output_of(python, "-c", "import sys; from importlib.metadata import version as v; "
-                                 'print(v("misp-opentaxii"), v("gunicorn"), "%d.%d.%d" % sys.version_info[:3])')
-            opentaxii, gunicorn, version = read_fields(versions or "? ? ?", 3)
-            self.info(f"misp-opentaxii {opentaxii}, gunicorn {gunicorn}, Python {version}, script {CTL_VERSION}")
+                                 'print(v("misp-opentaxii"), v("stix2"), v("gunicorn"), '
+                                 '"%d.%d.%d" % sys.version_info[:3])')
+            opentaxii, stix2, gunicorn, version = read_fields(versions or "? ? ? ?", 4)
+            self.info(f"misp-opentaxii {opentaxii}, stix2 {stix2}, gunicorn {gunicorn}, Python {version} "
+                      f"({cfg.VENV}), script {CTL_VERSION}")
         if self.client_mode == "curl":
             self.info(f"TAXII requests: curl (TAXII_CLIENT={cfg.TAXII_CLIENT})")
         elif self.client_installed():
@@ -3939,12 +3979,15 @@ class Service:
         self.step("remove files")
         self.safe_rm(cfg.INSTALL_DIR)
         self.info(f"kept: {cfg.CONF_DIR} (configuration, TLS), {cfg.DATA_DIR} (data), user {cfg.SERVICE_USER}")
+        self.info(f"the Python environment {cfg.VENV} went with {cfg.INSTALL_DIR}, TAXII client included: "
+                  f"{self.setup_env} sets it up again")
         self.info(f"'{me} install' reinstalls with the same data; '{me} purge' removes everything")
 
     def purge(self, backup):
         cfg = self.cfg
         self.lock()
-        self.warn(f"purge deletes: service {cfg.SERVICE_NAME}, {cfg.INSTALL_DIR}, {cfg.CONF_DIR} (configuration and "
+        self.warn(f"purge deletes: service {cfg.SERVICE_NAME}, {cfg.INSTALL_DIR} (Python environment), {cfg.CONF_DIR} "
+                  f"(configuration and "
                   f"TLS key), {cfg.DATA_DIR} (all accounts, collections and objects), {cfg.STATE_DIR} "
                   f"(sync watermarks), user {cfg.SERVICE_USER}")
         if not backup:
@@ -3963,7 +4006,7 @@ class Service:
         if os.path.exists("/tmp/auth.db") or os.path.exists("/tmp/data.db"):
             self.info("/tmp/auth.db and /tmp/data.db are OpenTAXII defaults from commands run without "
                       "OPENTAXII_CONFIG; delete them by hand if unused")
-        self.info(f"kept: the run logs in {cfg.LOG_DIR}, {self.config_path} and the environment {self.env_dir}")
+        self.info(f"kept: the run logs in {cfg.LOG_DIR} and {self.config_path}")
 
     def cmd_purge(self, args):
         self.purge(backup=not args.no_backup)
@@ -4054,15 +4097,13 @@ class Report:
         section("installation")
         capture("ls", "-la", cfg.INSTALL_DIR, cfg.CONF_DIR, f"{cfg.CONF_DIR}/tls", cfg.DATA_DIR)
         capture("id", cfg.SERVICE_USER)
-        if os.access(f"{cfg.VENV}/bin/pip", os.X_OK):
-            capture(f"{cfg.VENV}/bin/python", "--version")
-            capture(f"{cfg.VENV}/bin/pip", "list", "--disable-pip-version-check")
-        section(f"environment {self.env_dir} (TAXII_CLIENT={cfg.TAXII_CLIENT}, this run: {self.client_mode})")
-        if os.access(f"{self.env_dir}/bin/pip", os.X_OK):
-            capture(self.env_python, "--version")
-            capture(f"{self.env_dir}/bin/pip", "list", "--disable-pip-version-check")
-        else:
-            add(f"no virtualenv in {self.env_dir}: run {self.setup_env}")
+        section(f"Python environment {cfg.VENV} (TAXII_CLIENT={cfg.TAXII_CLIENT}, this run: {self.client_mode})")
+        capture("ls", "-ld", self.env_dir)
+        for env in dict.fromkeys(os.path.realpath(path) for path in (cfg.VENV, self.env_dir)):
+            if os.access(f"{env}/bin/python", os.X_OK):
+                capture(f"{env}/bin/python", "-c", LIST_PACKAGES)
+            else:
+                add(f"no environment in {env}: run {self.setup_env}")
         section(cfg.UNIT_FILE)
         capture("cat", cfg.UNIT_FILE)
         section(cfg.SERVER_YML)
@@ -4189,8 +4230,12 @@ class Ctl(Output, Processes, Http, TaxiiRequests, Checks, Installation, Transfer
                      "with single quotes: LOCAL_PASSWORD='p@ss $word'")
         # Settings in the file that the script does not know: typos.
         for name in unknown:
-            self.warn(f"unknown setting {name} in {path} (typo?)")
-        cfg.derive(self.script_dir)
+            if name in OBSOLETE_KEYS:
+                self.warn(f"{name} in {path} is no longer used: setup-env.sh installs OpenTAXII from this "
+                          "checkout, with the versions of its uv.lock")
+            else:
+                self.warn(f"unknown setting {name} in {path} (typo?)")
+        cfg.derive()
         problems = cfg.problems()
         if problems:
             for problem in problems:
@@ -4216,7 +4261,8 @@ class Ctl(Output, Processes, Http, TaxiiRequests, Checks, Installation, Transfer
                 os.makedirs(cfg.LOG_DIR, exist_ok=True)
         os.chmod(cfg.LOG_DIR, 0o700)
         self.log_path = f"{cfg.LOG_DIR}/{stamp_now()}-{self.command}.log"
-        self.log_stream = open_private(self.log_path, "a")
+        # As on stderr: a STIX id in a message may not be valid UTF-8.
+        self.log_stream = open_private(self.log_path, "a", errors="backslashreplace")
         latest = f"{cfg.LOG_DIR}/latest.log"
         link = f"{latest}.{os.getpid()}"
         os.symlink(os.path.basename(self.log_path), link)
@@ -4326,12 +4372,14 @@ MOVE_NOTES = (
     "When a server refuses a page because of invalid objects, sync, copy and push retry that page object by "
     "object, keep the refused objects in a -rejected.jsonl file next to the run log, and go on. --strict stops "
     "instead.",
-    "When a page gets no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, sync, copy and pull ask for it "
-    "again after 30 seconds, up to 3 times.",
+    "When a page gets no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a proxy, sync, copy and pull "
+    "ask for it again after 30 seconds, then 1, 2, 4 and 8 minutes.",
 )
 CLOSING_NOTES = (
     "TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby), which setup-env.sh installs in "
-    "venv/ next to the script. When it fails without an answer from the server, the script repeats the request "
+    "the Python environment of the server, INSTALL_DIR/venv (venv/ next to the script links to it). Run "
+    "setup-env.sh, or install, after a git pull: the server runs OpenTAXII from this checkout, with the versions "
+    "of its uv.lock. When the TAXII client fails without an answer from the server, the script repeats the request "
     "with curl and shows what curl sees (TLS or connection error). curl handles the requests itself with --curl, "
     "TAXII_CLIENT=curl, and for http:// URLs, which misp-cabby refuses.",
     "Each run logs to LOG_DIR (default /var/log/opentaxii-ctl; latest.log is the last run). On failure the "
@@ -4350,7 +4398,7 @@ def build_parser(prog):
                        help="configuration file (default: opentaxii-ctl.conf next to the script, "
                             "or $OPENTAXII_CTL_CONFIG)")
     group.add_argument("-v", "--verbose", action="store_true", default=argparse.SUPPRESS,
-                       help="show the output of apt, pip, systemctl and HTTP details")
+                       help="show the output of apt, setup-env.sh, systemctl and HTTP details")
     group.add_argument("-d", "--debug", action="store_true", default=argparse.SUPPRESS,
                        help="also write a call trace and HTTP headers next to the log")
     group.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS,
@@ -4402,10 +4450,11 @@ def build_parser(prog):
         return sub
 
     command("help", "this help", None)
-    sub = command("install", "packages, virtualenv, TLS, server config, systemd service, then account, API root "
-                             "and collection from the config; rerun it after changing the config",
+    sub = command("install", "packages, Python environment (setup-env.sh: OpenTAXII from this checkout), TLS, "
+                             "server config, systemd service, then account, API root and collection from the config; "
+                             "rerun it after changing the config or a git pull",
                   SECTION_INSTALL, root=True)
-    sub.add_argument("--force", action="store_true", help="reinstall the OpenTAXII package")
+    sub.add_argument("--force", action="store_true", help="recreate the Python environment")
     command("setup", "only (re)create the account, API root and collection; stores LOCAL_PASSWORD on the server",
             SECTION_INSTALL, root=True)
     sub = command("collection-add", "add a local collection (defaults: LOCAL_COLLECTION_*)", SECTION_INSTALL,
@@ -4449,12 +4498,13 @@ def build_parser(prog):
     command("stop", "stop the service", SECTION_SERVICE, root=True)
     command("restart", "restart the service", SECTION_SERVICE, root=True)
     command("backup", "configuration and databases to BACKUP_DIR", SECTION_SERVICE, root=True)
-    command("uninstall", "remove service and virtualenv; keep config, data, user", SECTION_SERVICE, root=True)
+    command("uninstall", "remove service and Python environment; keep config, data, user", SECTION_SERVICE,
+            root=True)
     sub = command("reinstall", "uninstall + install; --purge starts from scratch", SECTION_SERVICE, root=True)
     sub.add_argument("--purge", action="store_true", help="start from scratch: purge first")
     sub.add_argument("--no-backup", action="store_true", help="with --purge: no backup first")
-    sub.add_argument("--force", action="store_true", help="reinstall the OpenTAXII package")
-    sub = command("purge", "remove service, virtualenv, config, TLS, data and user (backup first unless "
+    sub.add_argument("--force", action="store_true", help="recreate the Python environment")
+    sub = command("purge", "remove service, Python environment, config, TLS, data and user (backup first unless "
                            "--no-backup)", SECTION_SERVICE, root=True)
     sub.add_argument("--no-backup", action="store_true", help="do not back up first")
     command("report", "bundle system info, config, service state, journal, a live check and the recent run "
@@ -4561,6 +4611,11 @@ def main(argv=None):
         server_main(argv[1:])
         return 0
     run_in_env(argv)
+    # After run_in_env: an older system Python (3.10 on Ubuntu 22.04) runs the
+    # script again with the Python of the environment.
+    if sys.version_info < (3, 11):
+        sys.exit("opentaxii-ctl needs Python 3.11 or later: run setup-env.sh --python 3.12, "
+                 "and the script runs with the Python of its environment")
     prog = os.path.basename(sys.argv[0])
     parser = build_parser(prog)
     options = parser.parse_args(argv)

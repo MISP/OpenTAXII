@@ -23,6 +23,8 @@ EclecticIQ considers the upstream project **feature-complete** and focuses on bu
 
 See how to install OpenTAXII from PyPI or a source checkout and start the development server. [Install with `uv`](https://misp.github.io/OpenTAXII/installation/installation.html#install-with-uv)
 
+For TAXII 2.1, [create an API root and collection](https://misp.github.io/OpenTAXII/usage/taxii2_apiroot_collections.html) and [publish and retrieve a STIX object](https://misp.github.io/OpenTAXII/usage/sending_requests.html#taxii-2).
+
 ## Getting started with OpenTAXII using Docker
 
 OpenTAXII can also be run using docker. This guide assumes that you have

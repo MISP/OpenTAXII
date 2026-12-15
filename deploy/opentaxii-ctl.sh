@@ -18,18 +18,26 @@ set -Eeuo pipefail
 
 readonly CTL_VERSION=0.1.0
 readonly TAXII_MT='application/taxii+json;version=2.1'
-# A page with no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy, is asked
-# for again (same 'next' token, same limit) after PAGE_RETRY_PAUSE seconds, up
-# to PAGE_RETRIES times. Such timeouts come and go: a request the server lost,
-# or a kept-alive connection a firewall dropped.
-readonly PAGE_RETRIES=3
-readonly PAGE_RETRY_PAUSE=30
+# A page with no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504 from a
+# proxy, is asked for again (same 'next' token) up to 5 times. These failures
+# come and go: a server failing for a moment or restarting, a page the server
+# was too slow to load, or a kept-alive connection a firewall dropped. The
+# pause (seconds) before each retry depends on the failure:
+# - HTTP 502 and 503, the server is down: SERVER_DOWN_PAUSES, about 15 minutes
+#   in all, time for the server to restart;
+# - HTTP 504 and no answer in time, the page was too slow: SLOW_PAGE_PAUSES.
+#   The failed request itself waited minutes, so the retry can follow at once.
+# Each retry also asks for 20% fewer objects (retry_limit), in case the page
+# was too slow to load; the next page goes back to the full limit.
+readonly SERVER_DOWN_PAUSES=(30 60 120 240 480)
+readonly SLOW_PAGE_PAUSES=(0 2 4 8 16)
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 readonly SCRIPT_PATH
 readonly SCRIPT_DIR=${SCRIPT_PATH%/*}
 readonly PROG=${0##*/}
-# The Python environment next to the script, made by setup-env.sh: its Python
-# runs the helpers, and its misp-cabby makes the TAXII requests.
+# The link next to the script to the Python environment setup-env.sh makes
+# (INSTALL_DIR/venv), shared with the server: its Python runs the helpers, and
+# its misp-cabby makes the TAXII requests.
 readonly ENV_DIR=$SCRIPT_DIR/venv
 readonly SETUP_ENV=$SCRIPT_DIR/setup-env.sh
 if [[ -x $ENV_DIR/bin/python ]]; then
@@ -210,7 +218,6 @@ on_exit() {
 # ---------------------------------------------------------------------------
 
 CONFIG_KEYS=(
-    OPENTAXII_VERSION OPENTAXII_PACKAGE GUNICORN_PACKAGE EXTRA_PIP_PACKAGES
     TAXII_CLIENT
     INSTALL_DIR CONF_DIR DATA_DIR SERVICE_NAME SERVICE_USER
     DOMAIN LISTEN_ADDRESS LISTEN_PORT WORKERS TIMEOUT MAX_CONTENT_LENGTH
@@ -224,13 +231,12 @@ CONFIG_KEYS=(
     REMOTE_TOKEN REMOTE_USER REMOTE_PASSWORD REMOTE_CA REMOTE_INSECURE
     PAGE_LIMIT PUSH_BATCH HTTP_TIMEOUT SKIP_REFUSED STATE_DIR LOG_DIR LOG_KEEP BACKUP_DIR
 )
+# Settings of earlier versions, ignored: setup-env.sh installs OpenTAXII from
+# the checkout, with the versions of its uv.lock.
+readonly OBSOLETE_KEYS=" OPENTAXII_VERSION OPENTAXII_PACKAGE GUNICORN_PACKAGE EXTRA_PIP_PACKAGES "
 readonly SECRET_KEYS=" AUTH_SECRET LOCAL_PASSWORD REMOTE_TOKEN REMOTE_PASSWORD "
 
 set_defaults() {
-    OPENTAXII_VERSION=1.0.0
-    OPENTAXII_PACKAGE=""
-    GUNICORN_PACKAGE="gunicorn>=23.0.0"
-    EXTRA_PIP_PACKAGES=""
     TAXII_CLIENT=cabby
     INSTALL_DIR=/opt/opentaxii
     CONF_DIR=/etc/opentaxii
@@ -330,16 +336,14 @@ load_config() {
 
     # Settings in the file that the script does not know: typos.
     while IFS= read -r name; do
-        if [[ " ${CONFIG_KEYS[*]} " != *" $name "* ]]; then
+        if [[ $OBSOLETE_KEYS == *" $name "* ]]; then
+            warn "$name in $CONFIG is no longer used: setup-env.sh installs OpenTAXII from this checkout, with the versions of its uv.lock"
+        elif [[ " ${CONFIG_KEYS[*]} " != *" $name "* ]]; then
             warn "unknown setting $name in $CONFIG (typo?)"
         fi
     done < <(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "$CONFIG")
 
     # Derived values.
-    OPENTAXII_PACKAGE=${OPENTAXII_PACKAGE:-https://github.com/MISP/OpenTAXII/releases/download/$OPENTAXII_VERSION/misp_opentaxii-$OPENTAXII_VERSION-py3-none-any.whl}
-    if [[ $OPENTAXII_PACKAGE != *://* && $OPENTAXII_PACKAGE != /* && $OPENTAXII_PACKAGE == *.whl ]]; then
-        OPENTAXII_PACKAGE=$SCRIPT_DIR/$OPENTAXII_PACKAGE
-    fi
     VENV=$INSTALL_DIR/venv
     CLIENT_MODE=$TAXII_CLIENT
     if (( FORCE_CURL )); then CLIENT_MODE=curl; fi
@@ -1052,7 +1056,7 @@ if __name__ == "__main__":
     COMMANDS[sys.argv[1]](*sys.argv[2:])
 PY
 
-    # TAXII client: misp-cabby's Client21, run with the client virtualenv.
+    # TAXII client: misp-cabby's Client21, run with the environment of setup-env.sh.
     cat >"$TMP/client.py" <<'PY'
 """TAXII 2.1 requests for opentaxii-ctl.sh, made with misp-cabby (cabby.client21).
 
@@ -1094,9 +1098,11 @@ CONFIG = {}
 EVENTS = False
 LAST = {}
 SESSIONS = []
-# See PAGE_RETRIES in the script.
-PAGE_RETRIES = 3
-PAGE_RETRY_PAUSE = 30
+# See SERVER_DOWN_PAUSES, SLOW_PAGE_PAUSES and retry_limit in the script.
+SERVER_DOWN_PAUSES = (30, 60, 120, 240, 480)
+SLOW_PAGE_PAUSES = (0, 2, 4, 8, 16)
+PAGE_RETRIES = len(SERVER_DOWN_PAUSES)
+PROXY_ERRORS = {502: "bad gateway", 503: "service unavailable", 504: "gateway timeout"}
 # Characters of match[id] values per manifest request: gunicorn refuses
 # request lines over 4094 bytes.
 PRECHECK_URL_BUDGET = 3000
@@ -1366,14 +1372,26 @@ class Target:
         emit("WARN", f"{label}: {self.side} accepted {accepted}, refused {refused} (saved to {self.rejects})")
 
 
-def timed_out(exc):
-    """How EXC says the server did not answer in time (PAGE_RETRIES), or ""."""
+def retry_limit(limit, retry):
+    """The page size for RETRY (0: first try) of a page of LIMIT objects: LIMIT
+    less 20% of it (rounded up) per retry, never under 10% of it (rounded up,
+    so at least 1): 100 gives 80, 60, 40, 20, 10. None (the server's default)
+    stays None."""
+    if not limit:
+        return limit
+    return max((limit + 9) // 10, limit - retry * ((limit + 4) // 5))
+
+
+def retry_reason(exc):
+    """What makes EXC a failure worth asking again for, and the pauses
+    before the retries (SERVER_DOWN_PAUSES or SLOW_PAGE_PAUSES); "" if not."""
     if isinstance(exc, requests.ReadTimeout):
-        return f"no answer within {CONFIG['timeout']}s"
+        return f"no answer within {CONFIG['timeout']}s", SLOW_PAGE_PAUSES
     response = getattr(exc, "response", None)
-    if isinstance(exc, requests.HTTPError) and response is not None and response.status_code == 504:
-        return "HTTP 504 (gateway timeout)"
-    return ""
+    if isinstance(exc, requests.HTTPError) and response is not None and response.status_code in PROXY_ERRORS:
+        code = response.status_code
+        return f"HTTP {code} ({PROXY_ERRORS[code]})", SLOW_PAGE_PAUSES if code == 504 else SERVER_DOWN_PAUSES
+    return "", ()
 
 
 def pull(args, target, out, stats):
@@ -1384,10 +1402,10 @@ def pull(args, target, out, stats):
         field, _, value = item.partition("=")
         match.setdefault(field, []).append(value)
 
-    def object_pages(token):
+    def object_pages(token, limit=None):
         # The script passes --added-after normalised by taxii.py stamp: the
-        # exact form misp-cabby accepts.
-        return root.object_pages(args.src_collection, limit=args.limit, match=match or None,
+        # exact form misp-cabby accepts. LIMIT: a page retry's smaller limit.
+        return root.object_pages(args.src_collection, limit=limit or args.limit, match=match or None,
                                  next_token=token, added_after=args.added_after or None)
 
     token = args.next
@@ -1405,20 +1423,29 @@ def pull(args, target, out, stats):
             complete = True
             break
         except FAILURES as exc:
-            why = timed_out(exc)
+            why, pauses = retry_reason(exc)
             # Without a 'next' token, only the first page can be asked for again.
             if why and retries < PAGE_RETRIES and (token or not number):
+                pause = pauses[retries]
                 retries += 1
-                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again in {PAGE_RETRY_PAUSE}s "
+                limit = retry_limit(args.limit, retries)
+                when = f"in {pause}s" if pause else "now"
+                smaller = f" with limit {limit}" if limit else ""
+                emit("WARN", f"page {number + 1}: {why} from {args.src}: asking again {when}{smaller} "
                              f"({retries}/{PAGE_RETRIES})")
-                time.sleep(PAGE_RETRY_PAUSE)
+                time.sleep(pause)
                 # On new connections: the timeout may come from a dead kept-alive one.
                 for session in SESSIONS:
                     session.close()
-                pages = object_pages(token)
+                pages = object_pages(token, limit)
                 continue
             fail(exc, args.src, f"page {number + 1}: read from {args.src}", "GET", op_url)
         number += 1
+        if retries and page.get("more") and page.get("next"):
+            # misp-cabby keeps the retry's smaller limit for the pages after:
+            # go on from this page's token with the full limit. (A server
+            # paging without 'next' keeps it: only its first page is retried.)
+            pages = object_pages(page["next"])
         retries = 0
         headers = LAST.get("headers") or {}
         stamp = taxii.parse_stamp(headers.get("X-TAXII-Date-Added-Last"))
@@ -1536,7 +1563,7 @@ if __name__ == "__main__":
     main()
 PY
 
-    # Server side: runs with the OpenTAXII virtualenv as the service user.
+    # Server side: runs with the Python environment as the service user.
     cat >"$TMP/server.py" <<'PY'
 import os
 import sys
@@ -2429,10 +2456,6 @@ preflight() {
     if ! command -v apt-get >/dev/null; then
         die "apt-get not found" "install python3-venv, curl, openssl and ca-certificates by hand, then rerun"
     fi
-    if [[ $CLIENT_MODE == cabby ]]; then
-        need_client
-        ok "TAXII client: misp-cabby $CLIENT_OK in $ENV_DIR"
-    fi
 
     listeners=$(ss -Hltnp "sport = :$LISTEN_PORT" 2>/dev/null || true)
     if [[ -n $listeners ]]; then
@@ -2449,25 +2472,22 @@ preflight() {
     mkdir -p "${INSTALL_DIR%/*}"
     avail=$(df -Pm "${INSTALL_DIR%/*}" | awk 'NR == 2 {print $4}')
     if (( ${avail:-0} < 300 )); then
-        warn "only ${avail} MB free under ${INSTALL_DIR%/*}: the virtualenv needs about 150 MB"
+        warn "only ${avail} MB free under ${INSTALL_DIR%/*}: the Python environment needs about 200 MB"
     else
         ok "disk: ${avail} MB free under ${INSTALL_DIR%/*}"
     fi
 
-    if [[ $OPENTAXII_PACKAGE == *://* ]]; then
-        rc=0
-        curl -sSfL --range 0-0 -o /dev/null --max-time 30 "$OPENTAXII_PACKAGE" 2>"$TMP/curl.err" || rc=$?
-        if (( rc == 0 )); then
-            ok "package reachable: $OPENTAXII_PACKAGE"
-        else
-            die "cannot download $OPENTAXII_PACKAGE: $(tr -s '\n' ' ' <"$TMP/curl.err")" \
-                "no internet access? Set https_proxy, or put the .whl next to the script and set OPENTAXII_PACKAGE to its file name"
-        fi
-    elif [[ ! -f $OPENTAXII_PACKAGE ]]; then
-        die "OPENTAXII_PACKAGE file not found: $OPENTAXII_PACKAGE"
-    else
-        ok "package file: $OPENTAXII_PACKAGE"
+    # setup-env.sh installs OpenTAXII from the checkout holding the script.
+    local checkout=${SCRIPT_DIR%/*}
+    if [[ ! -f $SETUP_ENV || ! -f $checkout/pyproject.toml ]]; then
+        die "$SCRIPT_DIR is not the deploy directory of an OpenTAXII checkout" \
+            "run the script from a checkout of the OpenTAXII repository: setup-env.sh installs OpenTAXII from it"
     fi
+    if [[ ! -f $checkout/uv.lock ]]; then
+        die "$checkout/uv.lock not found" \
+            "run 'uv lock' in a checkout with access to pypi.org and github.com, and commit uv.lock"
+    fi
+    ok "OpenTAXII checkout: $checkout"
     rc=0
     curl -sSf -o /dev/null --max-time 30 https://pypi.org/simple/pip/ 2>"$TMP/curl.err" || rc=$?
     if (( rc == 0 )); then
@@ -2476,7 +2496,7 @@ preflight() {
         warn "PyPI not reachable: $(tr -s '\n' ' ' <"$TMP/curl.err") - fine if nothing new must be installed"
     else
         die "PyPI not reachable: $(tr -s '\n' ' ' <"$TMP/curl.err")" \
-            "pip downloads the dependencies from pypi.org: set https_proxy or PIP_INDEX_URL"
+            "uv downloads the dependencies from pypi.org: set https_proxy"
     fi
 }
 
@@ -2515,43 +2535,30 @@ create_user_and_dirs() {
     ok "$INSTALL_DIR, $CONF_DIR and $DATA_DIR ready"
 }
 
+# The one Python environment of the server and the script, made by
+# setup-env.sh: OpenTAXII from this checkout, with the versions of its uv.lock.
 install_venv() {
-    local force=$1 system_python venv_python versions extra=()
-    local -a packages=("$OPENTAXII_PACKAGE" "$GUNICORN_PACKAGE")
+    local force=$1 versions opentaxii stix2 gunicorn version
+    local -a args=(--env "$VENV" --config "$CONFIG") modules=(opentaxii gunicorn)
     step "python environment"
-    system_python=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')
-    if [[ -x $VENV/bin/python ]]; then
-        venv_python=$("$VENV/bin/python" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null || echo broken)
-        if [[ ${venv_python%.*} != "${system_python%.*}" ]]; then
-            warn "$VENV uses Python $venv_python, the system has $system_python: recreating it"
-            safe_rm "$VENV"
-        fi
-    fi
-    if [[ ! -x $VENV/bin/python ]]; then
-        run "create virtualenv $VENV (Python $system_python)" python3 -m venv "$VENV"
-    else
-        ok "virtualenv $VENV exists (Python $venv_python)"
-    fi
-    run "upgrade pip" "$VENV/bin/pip" install --disable-pip-version-check -q -U pip
+    if [[ $force == yes ]]; then args+=(--force); fi
+    if [[ $TAXII_CLIENT == curl ]]; then args+=(--no-client); fi
+    run "${SETUP_ENV##*/} ${args[*]}" /bin/sh "$SETUP_ENV" "${args[@]}"
     case "$AUTH_DB_URL $DATA_DB_URL" in
-        *mysql+pymysql*) packages+=(PyMySQL) ;;
+        *mysql+pymysql*) modules+=(pymysql) ;;
     esac
     case "$AUTH_DB_URL $DATA_DB_URL" in
-        *postgresql*) packages+=(psycopg2-binary) ;;
+        *postgresql*) modules+=(psycopg2) ;;
     esac
-    if [[ -n $EXTRA_PIP_PACKAGES ]]; then
-        read -r -a extra <<<"$EXTRA_PIP_PACKAGES"
-        packages+=("${extra[@]}")
+    if ! "$VENV/bin/python" -c "import $(IFS=,; echo "${modules[*]}")"; then
+        die "$VENV lacks one of: ${modules[*]}" "run $SETUP_ENV --env $VENV --config $CONFIG and read its output"
     fi
-    run "pip install ${packages[*]##*/}" "$VENV/bin/pip" install --disable-pip-version-check -q "${packages[@]}"
-    if [[ $force == yes ]]; then
-        run "reinstall ${OPENTAXII_PACKAGE##*/} (--force)" "$VENV/bin/pip" install \
-            --disable-pip-version-check -q --force-reinstall --no-deps "$OPENTAXII_PACKAGE"
-    fi
-    versions=$("$VENV/bin/python" -c 'from importlib.metadata import version as v; print(v("misp-opentaxii"), v("gunicorn"))')
-    ok "installed misp-opentaxii ${versions% *}, gunicorn ${versions#* }"
-    if [[ ${versions% *} != "$OPENTAXII_VERSION" ]]; then
-        warn "OPENTAXII_VERSION is $OPENTAXII_VERSION but misp-opentaxii ${versions% *} is installed"
+    versions=$("$VENV/bin/python" -c 'import sys; from importlib.metadata import version as v; print(v("misp-opentaxii"), v("stix2"), v("gunicorn"), "%d.%d.%d" % sys.version_info[:3])')
+    read -r opentaxii stix2 gunicorn version <<<"$versions"
+    ok "$VENV: Python $version, misp-opentaxii $opentaxii, stix2 $stix2, gunicorn $gunicorn"
+    if [[ $TAXII_CLIENT == cabby ]]; then
+        need_client
+        ok "TAXII client: misp-cabby $CLIENT_OK in $ENV_DIR"
     fi
 }
 
@@ -2906,6 +2913,7 @@ TOTAL_PRESENT=0
 # parse_pull_options ARGS...: sets PULL_* and leaves the rest in REST.
 # COPY_OPTION: the last option given that only sync and copy take.
 parse_pull_options() {
+    local decoded
     REST=()
     PULL_LIMIT=$PAGE_LIMIT
     while (( $# )); do
@@ -2934,11 +2942,14 @@ parse_pull_options() {
             || usage_error "--added-after needs a timestamp such as 2026-01-31T00:00:00Z"
     fi
     if (( PULL_FULL )) && [[ -n $PULL_ADDED_AFTER ]]; then usage_error "--full and --added-after exclude each other"; fi
-    # A token copied from a request URL is percent-encoded (= as %3D): decode
-    # it, or the request would encode it a second time.
-    if [[ $PULL_NEXT =~ %[0-9A-Fa-f]{2} ]]; then
-        PULL_NEXT=$("$PYTHON" -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$PULL_NEXT")
-    fi
+    # A token copied from a request URL has = as %3D, or as %253D when that
+    # URL already held an encoded token: the request would encode it once more.
+    # OpenTAXII and OpenCTI send base64 tokens, which never hold %.
+    while [[ $PULL_NEXT =~ %[0-9A-Fa-f]{2} ]]; do
+        decoded=$("$PYTHON" -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "$PULL_NEXT")
+        if [[ $decoded == "$PULL_NEXT" ]]; then break; fi
+        PULL_NEXT=$decoded
+    done
 }
 
 # client_pull_args: copy/pull options for client.py, in CLIENT_ARGS.
@@ -3070,33 +3081,49 @@ check_side_name() {
     esac
 }
 
+# retry_limit RETRY: the page size for RETRY (0: first try) of a page of
+# PULL_LIMIT objects: PULL_LIMIT less 20% of it (rounded up) per retry, never
+# under 10% of it (rounded up, so at least 1): 100 gives 80, 60, 40, 20, 10.
+retry_limit() {
+    local limit=$((PULL_LIMIT - $1 * ((PULL_LIMIT + 4) / 5))) floor=$(((PULL_LIMIT + 9) / 10))
+    echo $((limit < floor ? floor : limit))
+}
+
 # pull_pages SRC RESUME_PREFIX CALLBACK ARGS...: GET every page of the SRC
 # collection; call CALLBACK ARGS ENVELOPE_FILE PAGE for each non-empty page.
 pull_pages() {
     local src=$1 resume=$2
     shift 2
-    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why
+    local url="${COLLECTION_URL[$src]}objects/" page=0 next=$PULL_NEXT retries=0 why pause when smaller
     local count more types new_next m summary stamp
     while :; do
         page=$((page + 1))
         RESUME_HINT="$resume${next:+ --next '$next'}"
         QUERY=()
-        if [[ -n $PULL_LIMIT ]]; then QUERY+=("limit=$PULL_LIMIT"); fi
+        if [[ -n $PULL_LIMIT ]]; then QUERY+=("limit=$(retry_limit "$retries")"); fi
         if [[ -n $PULL_ADDED_AFTER ]]; then QUERY+=("added_after=$PULL_ADDED_AFTER"); fi
         for m in "${PULL_MATCH[@]}"; do QUERY+=("match[${m%%=*}]=${m#*=}"); done
         if [[ -n $next ]]; then QUERY+=("next=$next"); fi
         http "$src" GET "$url"
         if [[ $HTTP_CODE != 200 ]]; then
-            why=""
-            if [[ $HTTP_CODE == 504 ]]; then
-                why="HTTP 504 (gateway timeout)"
-            elif [[ $HTTP_ERR == *"Operation timed out"* ]]; then
-                why="no answer within ${HTTP_TIMEOUT}s"
+            pause=${SERVER_DOWN_PAUSES[retries]:-}
+            case $HTTP_CODE in
+                502) why="HTTP 502 (bad gateway)" ;;
+                503) why="HTTP 503 (service unavailable)" ;;
+                504) why="HTTP 504 (gateway timeout)" pause=${SLOW_PAGE_PAUSES[retries]:-} ;;
+                *) why="" ;;
+            esac
+            if [[ $HTTP_ERR == *"Operation timed out"* ]]; then
+                why="no answer within ${HTTP_TIMEOUT}s" pause=${SLOW_PAGE_PAUSES[retries]:-}
             fi
-            if [[ -n $why ]] && (( retries < PAGE_RETRIES )); then
+            if [[ -n $why ]] && (( retries < ${#SERVER_DOWN_PAUSES[@]} )); then
                 retries=$((retries + 1))
-                warn "page $page: $why from $src: asking again in ${PAGE_RETRY_PAUSE}s ($retries/$PAGE_RETRIES)"
-                sleep "$PAGE_RETRY_PAUSE"
+                when="in ${pause}s"
+                if ((pause == 0)); then when="now"; fi
+                smaller=""
+                if [[ -n $PULL_LIMIT ]]; then smaller=" with limit $(retry_limit "$retries")"; fi
+                warn "page $page: $why from $src: asking again $when$smaller ($retries/${#SERVER_DOWN_PAUSES[@]})"
+                sleep "$pause"
                 page=$((page - 1))
                 continue
             fi
@@ -3606,13 +3633,14 @@ cmd_uninstall() {
     step "remove files"
     safe_rm "$INSTALL_DIR"
     info "kept: $CONF_DIR (configuration, TLS), $DATA_DIR (data), user $SERVICE_USER"
+    info "the Python environment $VENV went with $INSTALL_DIR, TAXII client included: $SETUP_ENV sets it up again"
     info "'$0 install' reinstalls with the same data; '$0 purge' removes everything"
 }
 
 do_purge() {
     local backup=$1
     lock
-    warn "purge deletes: service $SERVICE_NAME, $INSTALL_DIR, $CONF_DIR (configuration and TLS key), $DATA_DIR (all accounts, collections and objects), $STATE_DIR (sync watermarks), user $SERVICE_USER"
+    warn "purge deletes: service $SERVICE_NAME, $INSTALL_DIR (Python environment), $CONF_DIR (configuration and TLS key), $DATA_DIR (all accounts, collections and objects), $STATE_DIR (sync watermarks), user $SERVICE_USER"
     if [[ $backup == no ]]; then
         warn "--no-backup: nothing will be kept"
     fi
@@ -3635,7 +3663,7 @@ do_purge() {
     if [[ -e /tmp/auth.db || -e /tmp/data.db ]]; then
         info "/tmp/auth.db and /tmp/data.db are OpenTAXII defaults from commands run without OPENTAXII_CONFIG; delete them by hand if unused"
     fi
-    info "kept: the run logs in $LOG_DIR, $CONFIG and the environment $ENV_DIR"
+    info "kept: the run logs in $LOG_DIR and $CONFIG"
 }
 
 cmd_purge() {
@@ -3740,17 +3768,17 @@ cmd_report() {
         section "installation"
         capture ls -la "$INSTALL_DIR" "$CONF_DIR" "$CONF_DIR/tls" "$DATA_DIR"
         capture id "$SERVICE_USER"
-        if [[ -x $VENV/bin/pip ]]; then
-            capture "$VENV/bin/python" --version
-            capture "$VENV/bin/pip" list --disable-pip-version-check
-        fi
-        section "environment $ENV_DIR (TAXII_CLIENT=$TAXII_CLIENT, this run: $CLIENT_MODE)"
-        if [[ -x $ENV_DIR/bin/pip ]]; then
-            capture "$ENV_DIR/bin/python" --version
-            capture "$ENV_DIR/bin/pip" list --disable-pip-version-check
-        else
-            echo "no virtualenv in $ENV_DIR: run $SETUP_ENV"
-        fi
+        section "Python environment $VENV (TAXII_CLIENT=$TAXII_CLIENT, this run: $CLIENT_MODE)"
+        capture ls -ld "$ENV_DIR"
+        local env
+        # The environments of uv have no pip.
+        for env in $(readlink -f "$VENV" "$ENV_DIR" | sort -u); do
+            if [[ -x $env/bin/python ]]; then
+                capture "$env/bin/python" -c "import sys, importlib.metadata as m; print(sys.executable, 'Python', sys.version.split()[0]); print(*sorted(f\"{d.metadata['Name']} {d.version}\" for d in m.distributions()), sep='\\n')"
+            else
+                echo "no environment in $env: run $SETUP_ENV"
+            fi
+        done
         section "$UNIT_FILE"
         capture cat "$UNIT_FILE"
         section "$SERVER_YML"
@@ -3810,17 +3838,19 @@ Usage: $PROG [options] COMMAND [arguments]
 Options (anywhere on the line):
   -c, --config FILE   configuration (default: opentaxii-ctl.conf next to the
                       script, or \$OPENTAXII_CTL_CONFIG)
-  -v, --verbose       show the output of apt, pip, systemctl and HTTP details
+  -v, --verbose       show the output of apt, setup-env.sh, systemctl and HTTP details
   -d, --debug         also write a shell trace and HTTP headers next to the log
   -y, --yes           do not ask for confirmation
       --curl          send TAXII requests with curl instead of the TAXII client
   -h, --help          this help
 
 Install and set up:
-  install [--force]        packages, virtualenv, TLS, server config, systemd
-                           service, then account, API root and collection from
-                           the config. Rerun it after changing the config.
-                           --force reinstalls the OpenTAXII package.
+  install [--force]        packages, Python environment (setup-env.sh:
+                           OpenTAXII from this checkout), TLS, server config,
+                           systemd service, then account, API root and
+                           collection from the config. Rerun it after changing
+                           the config or a git pull. --force recreates the
+                           Python environment.
   setup                    only (re)create the account, API root and collection;
                            stores LOCAL_PASSWORD on the server
   collection-add [TITLE] [DESCRIPTION] [--id UUID] [--alias A] [--public] [--public-write]
@@ -3862,17 +3892,19 @@ Move objects (SRC and DST are local or remote):
   When a server refuses a page because of invalid objects, sync, copy and
   push retry that page object by object, keep the refused objects in a
   -rejected.jsonl file next to the run log, and go on. --strict stops instead.
-  When a page gets no answer within HTTP_TIMEOUT, or HTTP 504 from a proxy,
-  sync, copy and pull ask for it again after 30 seconds, up to 3 times.
+  When a page gets no answer within HTTP_TIMEOUT, or HTTP 502, 503 or 504
+  from a proxy, sync, copy and pull ask for it again after 30 seconds, then 1,
+  2, 4 and 8 minutes.
 
 Service and removal:
   start | stop | restart
   backup                   configuration and databases to BACKUP_DIR
-  uninstall                remove service and virtualenv; keep config, data, user
+  uninstall                remove service and Python environment; keep config,
+                           data, user
   reinstall [--purge] [--force]
                            uninstall + install; --purge starts from scratch
-  purge [--no-backup]      remove service, virtualenv, config, TLS, data and
-                           user (backup first unless --no-backup)
+  purge [--no-backup]      remove service, Python environment, config, TLS,
+                           data and user (backup first unless --no-backup)
 
 Support:
   report                   bundle system info, config, service state, journal,
@@ -3880,8 +3912,11 @@ Support:
                            secrets redacted
 
 TAXII requests go through the TAXII client misp-cabby (TAXII_CLIENT=cabby),
-which setup-env.sh installs in venv/ next to the script. When it fails without
-an answer from the server, the script repeats the request with curl and shows
+which setup-env.sh installs in the Python environment of the server,
+INSTALL_DIR/venv (venv/ next to the script links to it). Run setup-env.sh, or
+install, after a git pull: the server runs OpenTAXII from this checkout, with
+the versions of its uv.lock. When the TAXII client fails without an answer
+from the server, the script repeats the request with curl and shows
 what curl sees (TLS or connection error). curl handles the requests itself
 with --curl, TAXII_CLIENT=curl, and for http:// URLs, which misp-cabby
 refuses.

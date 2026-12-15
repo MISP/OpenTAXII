@@ -428,9 +428,11 @@ class TAXII1Server(BaseTAXIIServer):
 
 class TAXII2Server(BaseTAXIIServer):
     """
-    TAXII2 server class.
+    Handle TAXII 2.1 requests under /taxii2/.
 
-    Stub, implementation pending.
+    Serve discovery, API root and collection metadata, STIX objects, manifests,
+    object versions and submission status. The configured persistence API stores
+    the resources for this server.
     """
 
     persistence: Taxii2PersistenceManager

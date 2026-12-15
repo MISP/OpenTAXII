@@ -6,17 +6,11 @@ OpenTAXII can be configured using YAML configuration files.
 
 ## Default configuration
 
-OpenTAXII has default [configuration file](https://github.com/MISP/OpenTAXII/blob/master/opentaxii/defaults.yml) built in.
+The [bundled configuration](https://github.com/MISP/OpenTAXII/blob/master/opentaxii/defaults.yml) enables both TAXII 1.x and TAXII 2.1.
 
-By default:
-
-:   -   Provided Persistence API and Authentication API implementations are for SQL DB backends and use sqlite3 backend.
-    -   The sqlite3 database files will be automatically created in `/tmp/data.db` and `/tmp/auth.db`.
-    -   Services, collections and accounts are not configured automatically. This requires a manual operation (see below).
-    -   No signal hooks are attached.
-    -   There is only taxii1 support, taxii2 is disabled
-
-Default configuration file looks like this:
+-   Discovery at `/taxii2/` is public. [Create an API root and collection](../usage/taxii2_apiroot_collections.qmd) to start sharing STIX objects.
+-   OpenTAXII creates SQLite databases for data (`/tmp/data.db`) and accounts (`/tmp/auth.db`). You create the services, API roots, collections and accounts.
+-   No signal hooks are attached.
 
 ``` yaml
 ---
@@ -46,6 +40,15 @@ taxii1:
       create_tables: yes
 
 taxii2:
+  persistence_api:
+    class: opentaxii.persistence.sqldb.Taxii2SQLDatabaseAPI
+    parameters:
+      db_connection: sqlite:////tmp/data.db
+      create_tables: yes
+  title: "TAXII2 Server"
+  public_discovery: true
+  max_content_length: 209715200
+  enforce_required_references: false
 
 logging:
   opentaxii: info
@@ -54,17 +57,17 @@ logging:
 
 ::: {.callout-note}
 
-OpenTAXII uses a SQLite Database by default wich is intended only when running OpenTAXII in a development environment. Please use different SQL DB backend for running in a production environment.
+Use SQLite for local development. For production, choose a database such as PostgreSQL and replace the example authentication secret.
 :::
 
-An example of custom configuration that allows OpenTAXII to connect to production-ready PostgreSQL database:
+The two TAXII versions have separate persistence settings. To store both versions' data and the accounts in PostgreSQL, configure all three connections.
 
 ``` yaml
 ---
 auth_api:
   class: opentaxii.auth.sqldb.SQLDatabaseAPI
   parameters:
-    db_connection: postgresql://username:P@ssword@db.example.com:5432/databasename
+    db_connection: postgresql://username:password@db.example.com:5432/databasename
     create_tables: yes
     secret: SECRET-STRING-NEEDS-TO-BE-CHANGED
 
@@ -72,7 +75,14 @@ taxii1:
   persistence_api:
     class: opentaxii.persistence.sqldb.SQLDatabaseAPI
     parameters:
-      db_connection: postgresql://username:P@ssword@db.example.com:5432/databasename
+      db_connection: postgresql://username:password@db.example.com:5432/databasename
+      create_tables: yes
+
+taxii2:
+  persistence_api:
+    class: opentaxii.persistence.sqldb.Taxii2SQLDatabaseAPI
+    parameters:
+      db_connection: postgresql://username:password@db.example.com:5432/databasename
       create_tables: yes
 ```
 
@@ -99,19 +109,19 @@ taxii1:
 >         -   `parameters` --- the parameters used to instantiate the class
 >             -   `db_connection` --- the database connetion string
 >             -   `create_tables` --- boolean, if true, create tables on startup
-> -   `taxii2` --- taxii2-specific settings
+> -   `taxii2` --- TAXII 2.1 settings
 >     -   `persistence_api` --- configuration properties for Persistence API implementation.
 >         -   `class` --- the full import name of the class to use
 >         -   `parameters` --- the parameters used to instantiate the class
 >             -   `db_connection` --- the database connetion string
 >             -   `create_tables` --- boolean, if true, create tables on startup
->     -   `max_content_length` --- the maximum size of the request body in bytes that the server can support. Required field
->     -   `allow_custom_properties` --- boolean, if true, allow custom stix2 properties when posting objects (default: true)
+>     -   `max_content_length` --- maximum request body size in bytes (default `209715200`, or 200 MiB). The API root advertises this limit.
+>     -   `allow_custom_properties` --- allow custom STIX properties when posting objects (default `true`).
 >     -   `enforce_required_references` --- set to `true` to reject objects with missing required STIX references. The default is `false`, which accepts otherwise valid objects and logs a warning.
->     -   `public_discovery` - boolean, if true, do not require authentication for discovery of api roots (default: false)
->     -   `title` - title of the server, returned as part of the discovery of api roots. Required field
->     -   `contact` - contact for the server, returned as part of the discovery of api roots
->     -   `description` - description of the server, returned as part of the discovery of api roots
+>     -   `public_discovery` --- allow anonymous discovery at `/taxii2/` (default `true`). Set to `false` to require authentication for discovery. [Root and collection permissions](../usage/taxii2_apiroot_collections.qmd#who-can-access-the-collection) apply separately.
+>     -   `title` --- server title returned by discovery (required).
+>     -   `contact` --- optional contact information returned by discovery.
+>     -   `description` --- optional server description returned by discovery.
 > -   `logging` --- logging configuration.
 
 ## Custom configuration
@@ -120,7 +130,15 @@ To pass custom configuration to OpenTAXII server, specify an absolute path to yo
 
     $ export OPENTAXII_CONFIG=/path/to/configuration/file.yml
 
-This configuration file may fully or partially override default settings.
+OpenTAXII merges this file with the defaults. Omitting a section keeps its defaults. To run only TAXII 2.1 and require authentication for discovery, use this override and restart the server.
+
+``` yaml
+taxii1: null
+taxii2:
+  public_discovery: false
+```
+
+To run only TAXII 1.x, set `taxii2: null` instead.
 
 Example custom configuration:
 

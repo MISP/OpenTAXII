@@ -1,4 +1,4 @@
-FROM python:3.10 AS build
+FROM python:3.13 AS build
 LABEL maintainer="EclecticIQ <opentaxii@eclecticiq.com>"
 
 RUN apt-get update \
@@ -6,14 +6,11 @@ RUN apt-get update \
 
 RUN python3 -m venv /venv && /venv/bin/pip install -U pip setuptools
 
-COPY ./requirements.txt ./requirements-docker.txt /opentaxii/
-RUN /venv/bin/pip install -r /opentaxii/requirements.txt -r /opentaxii/requirements-docker.txt
-
 COPY . /opentaxii
-RUN /venv/bin/pip install /opentaxii
+RUN /venv/bin/pip install "/opentaxii[mysql,postgres]" gunicorn==27.0.1
 
 
-FROM python:3.10-slim AS prod
+FROM python:3.13-slim AS prod
 LABEL maintainer="EclecticIQ <opentaxii@eclecticiq.com>"
 COPY --from=build /venv /venv
 

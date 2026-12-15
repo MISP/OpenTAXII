@@ -1,13 +1,84 @@
 ---
-title: "TAXII 2: API Root and collections"
+title: "TAXII 2.1: API roots and collections"
 ---
 
-API Root and collections can be created with CLI commands or with custom code talking to a specific Persistent API implementation/backend.
+An **API root** groups collections under one URL. A **collection** holds STIX objects and their versions. Clients start at `/taxii2/` to discover API roots, then ask a root for its collections.
 
-## CLI commands
+OpenTAXII serves TAXII 2.1 alongside TAXII 1.x by default. A fresh database has no API roots, so discovery returns `"api_roots": []`. The services and collections in `opentaxii-sync-data` belong to TAXII 1.x. Use the commands below or the [persistence API](../references/opentaxii_apis.qmd#opentaxii.persistence.api.OpenTAXII2PersistenceAPI) to create TAXII 2.1 resources.
 
-``` shell
-opentaxii-add-api-root --title default --description "The default API root" --default
+## Create a local collection {#cli-commands}
 
-opentaxii-add-collection --rootid <root-uuid> --title "A collection" --public
+If you used the [Compose setup script](../installation/docker.qmd#taxii-2-instance-with-compose), skip these commands. The script creates the same root ID and a public collection without an alias. Use its collection UUID in the [request examples](sending_requests.qmd#taxii-2).
+
+Start the [development server](../installation/installation.qmd#install-with-uv). In a second terminal, activate the same virtual environment (`. .venv/bin/activate` with uv). If you use a [custom configuration](../installation/configuration.qmd#custom-configuration), set `OPENTAXII_CONFIG` to the same absolute path in both terminals so the commands and server use the same databases.
+
+Run these commands once on a fresh instance. The example assigns a UUID so you can pass it directly to the collection command.
+
+``` sh
+root_id=b96631e7-f1c1-43dd-b9d6-55d634f31c41
+opentaxii-add-api-root --id "$root_id" --title "Example" --default --public
+opentaxii-add-collection --rootid "$root_id" --title "Example identities" \
+  --alias identities --public
 ```
+
+-   `--default` selects the root advertised in the discovery response's `default` field. Choose only one default. Omit `--id` to generate a UUID and look it up in `api_roots` before creating the collection.
+-   `--rootid` takes the root UUID. The collection gets its own UUID. You can use its `--alias` in request URLs in place of that collection UUID. Aliases must be unique within a root.
+
+## Who can access the collection? {#who-can-access-the-collection}
+
+Discovery, root information and collection access have separate controls.
+
+| Setting | What clients can do without signing in |
+|---|---|
+| `taxii2.public_discovery: true` | Discover root paths, including those of private roots. |
+| `opentaxii-add-api-root --public` | Read root information, list collection metadata and check submission status under that root. |
+| `opentaxii-add-collection --public` | Read objects, manifests and version lists. |
+| `opentaxii-add-collection --public-write` | Submit objects. Combining this with `--public` also allows anonymous deletion. |
+
+The example grants public read access only. An anonymous client sees `"can_read": true` and `"can_write": false` in the collection list. An authenticated writer sees `"can_write": true`. Making discovery private does not restrict direct requests to a public collection.
+
+For private access, omit the corresponding public flags. An [account](accounts.qmd) can have `read`, `write` or both permissions. The account's `permissions` mapping uses the **collection UUID** as the key and a list such as `["write"]` as the value. Administrators have both permissions on every collection.
+
+Follow the [TAXII 2.1 request examples](sending_requests.qmd#taxii-2) to discover the collection, publish a STIX identity and read it back.
+
+## Clean up old object versions
+
+Run `opentaxii-collection-cleanup` locally with the server's `OPENTAXII_CONFIG`. Select one API root and one collection by UUID or alias. The command previews how many versions would be deleted. Add `--apply` to delete them permanently. Back up the database before applying a new policy.
+
+The examples use the `identities` collection and `root_id` from the setup above.
+
+``` sh
+# Preview versions added before midnight UTC on January 1.
+opentaxii-collection-cleanup -r "$root_id" -c identities --before 2026-01-01T00:00:00Z
+
+# Preview removal of all but the 10,000 newest versions.
+opentaxii-collection-cleanup -r "$root_id" -c identities --keep 10000
+
+# Apply the cutoff while protecting the newest 10,000 versions.
+opentaxii-collection-cleanup -r "$root_id" -c identities \
+  --before 2026-01-01T00:00:00Z --keep 10000 --apply
+```
+
+The cutoff uses the collection's `date_added`. Versions added exactly at the cutoff stay. Supply an ISO 8601 timestamp with `Z` or a UTC offset. The positive count applies across the collection, so two versions of the same STIX ID count twice. Ties in arrival time follow collection order by STIX ID and version, with the highest values kept first.
+
+With both options, the default protects recent arrivals **and** the newest N versions. Add `--match-any` to delete versions that match either removal rule. This can leave fewer than N versions, even an empty collection. Each run evaluates the current data. The collection, other collections and submission history remain intact.
+
+### Python library
+
+Inside a server context, use the TAXII 2.1 persistence manager with an account that has read and write access. Both preview and deletion return a count.
+
+``` python
+from datetime import datetime, timezone
+from uuid import UUID
+
+persistence = server.servers.taxii2.persistence
+count = persistence.cleanup_collection(
+    UUID("b96631e7-f1c1-43dd-b9d6-55d634f31c41"),
+    "identities",
+    before=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    keep=10000,
+    dry_run=True,
+)
+```
+
+Use `dry_run=False` to commit the deletion and `match_any=True` to select either rule. The underlying persistence API accepts a collection UUID as its first argument.
