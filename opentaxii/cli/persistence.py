@@ -1,4 +1,5 @@
 import argparse
+import datetime
 import uuid
 
 import structlog
@@ -7,6 +8,7 @@ import yaml
 from opentaxii.cli import app
 from opentaxii.entities import Account
 from opentaxii.local import context
+from opentaxii.persistence.exceptions import DoesNotExistError
 from opentaxii.utils import sync_conf_dict_into_db
 
 log = structlog.getLogger(__name__)
@@ -169,6 +171,72 @@ def add_collection():
             is_public=args.public,
             is_public_write=args.public_write,
         )
+
+
+def collection_cleanup():
+    """Preview or apply retention rules to a local TAXII 2.1 collection."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Clean up stored TAXII 2.1 object versions by date added. "
+            "By default a version must match all supplied rules."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "-r", "--rootid", required=True, type=uuid.UUID, help="API root UUID"
+    )
+    parser.add_argument(
+        "-c", "--collection", required=True, help="Collection UUID or alias"
+    )
+    parser.add_argument(
+        "--before",
+        type=datetime.datetime.fromisoformat,
+        help="Match versions added before this ISO 8601 timestamp with time zone",
+    )
+    parser.add_argument(
+        "--keep",
+        type=int,
+        metavar="N",
+        help="Match versions outside the newest N in the collection",
+    )
+    parser.add_argument(
+        "--match-any",
+        action="store_true",
+        help="Match either rule, even if this leaves fewer than N versions",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview only (default)")
+    mode.add_argument(
+        "--apply", action="store_true", help="Permanently delete matching versions"
+    )
+    args = parser.parse_args()
+    if args.before is None and args.keep is None:
+        parser.error("specify --before or --keep")
+    if args.before is not None and args.before.utcoffset() is None:
+        parser.error("--before must include a time zone, e.g. 2026-01-01T00:00:00Z")
+    if args.keep is not None and args.keep < 1:
+        parser.error("--keep must be a positive integer")
+
+    with app.app_context():
+        previous = getattr(context, "account", None)
+        context.account = local_admin
+        try:
+            count = app.taxii_server.servers.taxii2.persistence.cleanup_collection(
+                args.rootid,
+                args.collection,
+                before=args.before,
+                keep=args.keep,
+                match_any=args.match_any,
+                dry_run=not args.apply,
+            )
+        except DoesNotExistError:
+            parser.error(
+                f"collection {args.collection!r} not found in root {args.rootid}"
+            )
+        finally:
+            context.account = previous
+    action = "Deleted" if args.apply else "Dry run: would delete"
+    print(f"{action} {count} object version(s) from {args.collection}")
 
 
 def job_cleanup():

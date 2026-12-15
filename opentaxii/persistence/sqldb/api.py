@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Tuple, no_type_check
 import six
 import sqlalchemy
 import structlog
-from sqlalchemy import and_, func, literal, or_
+from sqlalchemy import and_, func, literal, or_, tuple_
 from sqlalchemy.orm import Query, aliased, load_only
 
 from opentaxii.common.sqldb import BaseSQLDatabaseAPI
@@ -1112,6 +1112,50 @@ class Taxii2SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXII2PersistenceAPI):
             more,
             next_param,
         )
+
+    def cleanup_collection(
+        self,
+        collection_id: uuid.UUID,
+        *,
+        before: Optional[datetime.datetime] = None,
+        keep: Optional[int] = None,
+        match_any: bool = False,
+        dry_run: bool = True,
+    ) -> int:
+        """Preview or delete versions using collection arrival order."""
+        if before is None and keep is None:
+            raise ValueError("Specify before or keep")
+        if before is not None and before.utcoffset() is None:
+            raise ValueError("before must include a time zone")
+        if not isinstance(dry_run, bool) or not isinstance(match_any, bool):
+            raise ValueError("dry_run and match_any must be booleans")
+
+        obj = taxii2models.STIXObject
+        query = self._objects_query(collection_id, ordered=False)
+        rules = []
+        if before is not None:
+            rules.append(obj.date_added < before)
+        if keep is not None:
+            if type(keep) is not int or keep < 1:
+                raise ValueError("keep must be a positive integer")
+            # Find just the oldest retained key in reverse pagination order.
+            # Count across the entire collection before applying the cutoff.
+            keys = (obj.date_added, obj.id, obj.version)
+            boundary = (
+                query.with_entities(*keys)
+                .order_by(*(key.desc() for key in keys))
+                .offset(keep - 1)
+                .first()
+            )
+            rules.append(
+                tuple_(*keys) < tuple(boundary) if boundary else sqlalchemy.false()
+            )
+        query = query.filter(or_(*rules) if match_any else and_(*rules))
+        if dry_run:
+            return query.count()
+        removed = query.delete(synchronize_session=False)
+        self.db.session.commit()
+        return removed
 
     def delete_object(
         self,

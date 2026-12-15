@@ -557,14 +557,9 @@ class Taxii2PersistenceManager:
             raise DoesNotExistError()
         return (versions, more, next_param)
 
-    def delete_object(
-        self,
-        api_root_id: uuid.UUID,
-        collection_id_or_alias: str,
-        object_id: str,
-        match_version: Optional[List[str]] = None,
-        match_spec_version: Optional[List[str]] = None,
-    ) -> None:
+    def _collection_for_deletion(
+        self, api_root_id: uuid.UUID, collection_id_or_alias: str
+    ) -> Collection:
         collection = self.get_collection(
             api_root_id=api_root_id, collection_id_or_alias=collection_id_or_alias
         )
@@ -578,6 +573,37 @@ class Taxii2PersistenceManager:
             raise NoReadPermission
         if not collection.can_write(context.account):
             raise NoWritePermission
+        return collection
+
+    def cleanup_collection(
+        self,
+        api_root_id: uuid.UUID,
+        collection_id_or_alias: str,
+        *,
+        before: Optional[datetime.datetime] = None,
+        keep: Optional[int] = None,
+        match_any: bool = False,
+        dry_run: bool = True,
+    ) -> int:
+        """Preview or remove versions with the same permissions as object deletion."""
+        collection = self._collection_for_deletion(api_root_id, collection_id_or_alias)
+        return self.api.cleanup_collection(
+            collection.id,
+            before=before,
+            keep=keep,
+            match_any=match_any,
+            dry_run=dry_run,
+        )
+
+    def delete_object(
+        self,
+        api_root_id: uuid.UUID,
+        collection_id_or_alias: str,
+        object_id: str,
+        match_version: Optional[List[str]] = None,
+        match_spec_version: Optional[List[str]] = None,
+    ) -> None:
+        collection = self._collection_for_deletion(api_root_id, collection_id_or_alias)
         return self.api.delete_object(
             collection_id=collection.id,
             object_id=object_id,

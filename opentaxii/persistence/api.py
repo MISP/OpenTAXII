@@ -378,6 +378,25 @@ class OpenTAXII2PersistenceAPI:
         """
         raise NotImplementedError
 
+    def cleanup_collection(
+        self,
+        collection_id: uuid.UUID,
+        *,
+        before: Optional[datetime.datetime] = None,
+        keep: Optional[int] = None,
+        match_any: bool = False,
+        dry_run: bool = True,
+    ) -> int:
+        """Count or delete stored object versions in one TAXII 2.1 collection.
+
+        Supply a timezone-aware ``before`` cutoff, a positive ``keep`` count, or
+        both. The rules select versions added strictly before the cutoff
+        and versions outside the newest ``keep`` in the collection. By default
+        all supplied rules must match. Set ``match_any=True`` for either rule.
+        Set ``dry_run=False`` to delete. Return the number matched or deleted.
+        """
+        raise NotImplementedError
+
     def delete_object(
         self,
         collection_id: uuid.UUID,
