@@ -7,7 +7,8 @@ name = "misp-opentaxii"
 dynamic = ["version"]
 description = "TAXII server implementation in Python maintained by the MISP Project"
 readme = "README.md"
-requires-python = ">=3.11"
+# The Pythons CI tests.
+requires-python = ">=3.11,<3.16"
 license = "BSD-3-Clause"
 license-files = ["LICENSE.md"]
 authors = [{name = "EclecticIQ"}]
@@ -29,27 +30,32 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
+# Each minimum is the latest release at the time of a release.
 dependencies = [
-    "pytz>=2017.2",
-    "misp-libtaxii>=1.2.0",
-    "lxml>=4.3.1",
-    "pyyaml>=3.11",
-    "flask>=0.10.1",
+    "pytz>=2026.6",
+    "misp-libtaxii>=1.3.0",
+    # lxml 6.2.1 can abort in TAXII 1 XML tests on PyPy (e55781f): PyPy keeps
+    # 6.1.3 until an lxml release fixes it.
+    "lxml>=6.2.1; platform_python_implementation != 'PyPy'",
+    "lxml>=6.1.3; platform_python_implementation == 'PyPy'",
+    "pyyaml>=6.0.5",
+    "flask>=3.1.3",
+    "werkzeug>=3.1.9",
     "sqlalchemy>=2.1.10",
-    "structlog>=18.1.0",
-    "blinker>=1.4",
-    "pyjwt>=1.4.0",
-    "six>=1.10.0",
-    "stix2>=3.0.1",
-    "marshmallow>=3.10.0",
+    "structlog>=26.1.0",
+    "blinker>=1.9.0",
+    "pyjwt>=2.15.1",
+    "six>=1.17.0",
+    "stix2>=3.0.2",
+    "marshmallow>=4.4.0",
 ]
 
 # Database drivers. mysqlclient and psycopg2-binary for CPython; PyMySQL (pure
 # Python) and psycopg2cffi for PyPy, and PyMySQL for deploy/opentaxii-ctl.py.
 [project.optional-dependencies]
-mysql = ["mysqlclient>=2.0.3"]
-pymysql = ["PyMySQL>=1.1.1"]
-postgres = ["psycopg2-binary>=2.9.1"]
+mysql = ["mysqlclient>=2.3.2"]
+pymysql = ["PyMySQL>=1.2.4"]
+postgres = ["psycopg2-binary>=2.9.13"]
 postgres-pypy = ["psycopg2cffi>=2.9.0"]
 
 [project.urls]
@@ -73,16 +79,16 @@ opentaxii-job-cleanup = "opentaxii.cli.persistence:job_cleanup"
 # installs a group with --group NAME (pip 25.1 or later).
 [dependency-groups]
 test = [
-    "pytest>=4.6",
-    "pytest-cov",
-    "factory-boy>=3.2.1",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "factory-boy>=3.3.3",
 ]
-interrogate = ["interrogate>=1.5.0"]
+interrogate = ["interrogate>=1.7.0"]
 dev = [
     {include-group = "test"},
     {include-group = "interrogate"},
-    "flake8",
-    "ipdb",
+    "flake8>=7.5.0",
+    "ipdb>=0.13.13",
     "mypy==2.4.1",
     "types-six==1.17.0.20261008",
     "types-PyYAML==6.0.12.20261206",
@@ -92,13 +98,22 @@ dev = [
 ]
 docs = ["quartodoc==0.11.1"]
 # deploy/setup-env.sh: the server's gunicorn, and the TAXII client of the
-# deploy scripts. misp-cabby comes from a branch that supports Python 3.11 to
-# 3.15 (its PyPI release: 3.11 and 3.12), see [tool.uv.sources].
-deploy = ["gunicorn>=23.0.0"]
-taxii-client = ["misp-cabby"]
+# deploy scripts, which the MISP feed round trip also uses.
+deploy = ["gunicorn>=27.0.1"]
+taxii-client = ["misp-cabby>=1.1.0"]
+# tests/integration/test_misp_feed.py, with test and taxii-client (tox -e
+# py312-feed-round-trip).
+feed-round-trip = [
+    "misp-stix>=2026.12.10",
+    "trustme>=1.2.1",
+]
 
+# Temporary: misp-libtaxii 1.3.0 and misp-cabby 1.1.0 are not on PyPI yet, so
+# uv takes them from MISP master. Remove this table, and run `uv lock`, once
+# they are.
 [tool.uv.sources]
-misp-cabby = { git = "https://github.com/chrisr3d/cabby", branch = "fix-python-versions" }
+misp-libtaxii = { git = "https://github.com/MISP/libtaxii", branch = "master" }
+misp-cabby = { git = "https://github.com/MISP/cabby", branch = "master" }
 
 [tool.setuptools.dynamic]
 version = {attr = "opentaxii._version.__version__"}
