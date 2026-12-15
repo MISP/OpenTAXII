@@ -40,3 +40,45 @@ The example grants public read access only. An anonymous client sees `"can_read"
 For private access, omit the corresponding public flags. An [account](accounts.qmd) can have `read`, `write` or both permissions. The account's `permissions` mapping uses the **collection UUID** as the key and a list such as `["write"]` as the value. Administrators have both permissions on every collection.
 
 Follow the [TAXII 2.1 request examples](sending_requests.qmd#taxii-2) to discover the collection, publish a STIX identity and read it back.
+
+## Clean up old object versions
+
+Run `opentaxii-collection-cleanup` locally with the server's `OPENTAXII_CONFIG`. Select one API root and one collection by UUID or alias. The command previews how many versions would be deleted. Add `--apply` to delete them permanently. Back up the database before applying a new policy.
+
+The examples use the `identities` collection and `root_id` from the setup above.
+
+``` sh
+# Preview versions added before midnight UTC on January 1.
+opentaxii-collection-cleanup -r "$root_id" -c identities --before 2026-01-01T00:00:00Z
+
+# Preview removal of all but the 10,000 newest versions.
+opentaxii-collection-cleanup -r "$root_id" -c identities --keep 10000
+
+# Apply the cutoff while protecting the newest 10,000 versions.
+opentaxii-collection-cleanup -r "$root_id" -c identities \
+  --before 2026-01-01T00:00:00Z --keep 10000 --apply
+```
+
+The cutoff uses the collection's `date_added`. Versions added exactly at the cutoff stay. Supply an ISO 8601 timestamp with `Z` or a UTC offset. The positive count applies across the collection, so two versions of the same STIX ID count twice. Ties in arrival time follow collection order by STIX ID and version, with the highest values kept first.
+
+With both options, the default protects recent arrivals **and** the newest N versions. Add `--match-any` to delete versions that match either removal rule. This can leave fewer than N versions, even an empty collection. Each run evaluates the current data. The collection, other collections and submission history remain intact.
+
+### Python library
+
+Inside a server context, use the TAXII 2.1 persistence manager with an account that has read and write access. Both preview and deletion return a count.
+
+``` python
+from datetime import datetime, timezone
+from uuid import UUID
+
+persistence = server.servers.taxii2.persistence
+count = persistence.cleanup_collection(
+    UUID("b96631e7-f1c1-43dd-b9d6-55d634f31c41"),
+    "identities",
+    before=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    keep=10000,
+    dry_run=True,
+)
+```
+
+Use `dry_run=False` to commit the deletion and `match_any=True` to select either rule. The underlying persistence API accepts a collection UUID as its first argument.
