@@ -40,6 +40,8 @@ subprocess.run(
 raw_reference.unlink()
 
 changelog = (docs.parent / "CHANGES.md").read_text(encoding="utf-8")
-(output / "changes.md").write_text(
-    changelog.partition("\n")[2].lstrip(), encoding="utf-8"
-)
+changelog = changelog.partition("\n")[2].lstrip()
+# Git comments in list items (e.g. "  # Conflicts:") look like chapter
+# headings to Pandoc. Typst cannot insert a chapter break inside a list.
+changelog = re.sub(r"^  #(?=[ \t])", r"  \\#", changelog, flags=re.MULTILINE)
+(output / "changes.md").write_text(changelog, encoding="utf-8")
