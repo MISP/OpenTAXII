@@ -2,16 +2,18 @@
 
 import datetime
 import uuid
+from typing import Any, Dict, List, Optional
 
 import sqlalchemy
 from sqlalchemy import literal
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from opentaxii.persistence.sqldb.common import GUID, UTCDateTime
 from opentaxii.taxii2 import entities
 
-Base = declarative_base()
+
+class Base(DeclarativeBase):
+    """Declarative base of the TAXII 2 tables."""
 
 
 class ApiRoot(Base):
@@ -19,13 +21,15 @@ class ApiRoot(Base):
 
     __tablename__ = "opentaxii_api_root"
 
-    id = sqlalchemy.Column(GUID, primary_key=True, default=uuid.uuid4)
-    default = sqlalchemy.Column(sqlalchemy.Boolean, nullable=False)
-    title = sqlalchemy.Column(sqlalchemy.String(100), nullable=False, index=True)
-    description = sqlalchemy.Column(sqlalchemy.Text)
-    is_public = sqlalchemy.Column(sqlalchemy.Boolean, nullable=False)
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    default: Mapped[bool] = mapped_column(sqlalchemy.Boolean, nullable=False)
+    title: Mapped[str] = mapped_column(
+        sqlalchemy.String(100), nullable=False, index=True
+    )
+    description: Mapped[Optional[str]] = mapped_column(sqlalchemy.Text)
+    is_public: Mapped[bool] = mapped_column(sqlalchemy.Boolean, nullable=False)
 
-    collections = relationship("Collection", back_populates="api_root")
+    collections: Mapped[List["Collection"]] = relationship(back_populates="api_root")
 
     def set_default(self, session: sqlalchemy.orm.Session):
         """Set this api root as default. Make sure there is always at most 1 default api root."""
@@ -47,21 +51,33 @@ class Job(Base):
 
     __tablename__ = "opentaxii_job"
 
-    id = sqlalchemy.Column(GUID, primary_key=True, default=uuid.uuid4)
-    api_root_id = sqlalchemy.Column(
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    api_root_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         GUID, sqlalchemy.ForeignKey("opentaxii_api_root.id", ondelete="CASCADE")
     )
-    status = sqlalchemy.Column(
+    status: Mapped[Optional[str]] = mapped_column(
         sqlalchemy.Enum("pending", "complete", name="job_status_enum")
     )
-    request_timestamp = sqlalchemy.Column(UTCDateTime, nullable=True)
-    completed_timestamp = sqlalchemy.Column(UTCDateTime, nullable=True)
-    total_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=True)
-    success_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=True)
-    failure_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=True)
-    pending_count = sqlalchemy.Column(sqlalchemy.Integer, nullable=True)
+    request_timestamp: Mapped[Optional[datetime.datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    completed_timestamp: Mapped[Optional[datetime.datetime]] = mapped_column(
+        UTCDateTime, nullable=True
+    )
+    total_count: Mapped[Optional[int]] = mapped_column(
+        sqlalchemy.Integer, nullable=True
+    )
+    success_count: Mapped[Optional[int]] = mapped_column(
+        sqlalchemy.Integer, nullable=True
+    )
+    failure_count: Mapped[Optional[int]] = mapped_column(
+        sqlalchemy.Integer, nullable=True
+    )
+    pending_count: Mapped[Optional[int]] = mapped_column(
+        sqlalchemy.Integer, nullable=True
+    )
 
-    details = relationship("JobDetail", back_populates="job")
+    details: Mapped[List["JobDetail"]] = relationship(back_populates="job")
 
     __table_args__ = (
         sqlalchemy.Index("ix_opentaxii_job_api_root_id_id", api_root_id, id),
@@ -96,18 +112,18 @@ class JobDetail(Base):
 
     __tablename__ = "opentaxii_job_detail"
 
-    id = sqlalchemy.Column(GUID, primary_key=True, default=uuid.uuid4)
-    job_id = sqlalchemy.Column(
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    job_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         GUID, sqlalchemy.ForeignKey("opentaxii_job.id", ondelete="CASCADE"), index=True
     )
-    stix_id = sqlalchemy.Column(sqlalchemy.String(100), index=True)
-    version = sqlalchemy.Column(UTCDateTime)
-    message = sqlalchemy.Column(sqlalchemy.Text)
-    status = sqlalchemy.Column(
+    stix_id: Mapped[Optional[str]] = mapped_column(sqlalchemy.String(100), index=True)
+    version: Mapped[Optional[datetime.datetime]] = mapped_column(UTCDateTime)
+    message: Mapped[Optional[str]] = mapped_column(sqlalchemy.Text)
+    status: Mapped[Optional[str]] = mapped_column(
         sqlalchemy.Enum("success", "failure", "pending", name="job_detail_status_enum")
     )
 
-    job = relationship("Job", back_populates="details")
+    job: Mapped[Optional[Job]] = relationship(back_populates="details")
 
     @classmethod
     def from_entity(cls, entity: entities.JobDetail):
@@ -120,18 +136,20 @@ class Collection(Base):
 
     __tablename__ = "opentaxii_collection"
 
-    id = sqlalchemy.Column(GUID, primary_key=True, default=uuid.uuid4)
-    api_root_id = sqlalchemy.Column(
+    id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    api_root_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         GUID, sqlalchemy.ForeignKey("opentaxii_api_root.id", ondelete="CASCADE")
     )
-    title = sqlalchemy.Column(sqlalchemy.String(100), nullable=False, index=True)
-    description = sqlalchemy.Column(sqlalchemy.Text)
-    alias = sqlalchemy.Column(sqlalchemy.String(100), nullable=True)
-    is_public = sqlalchemy.Column(sqlalchemy.Boolean, nullable=False)
-    is_public_write = sqlalchemy.Column(sqlalchemy.Boolean, nullable=False)
+    title: Mapped[str] = mapped_column(
+        sqlalchemy.String(100), nullable=False, index=True
+    )
+    description: Mapped[Optional[str]] = mapped_column(sqlalchemy.Text)
+    alias: Mapped[Optional[str]] = mapped_column(sqlalchemy.String(100), nullable=True)
+    is_public: Mapped[bool] = mapped_column(sqlalchemy.Boolean, nullable=False)
+    is_public_write: Mapped[bool] = mapped_column(sqlalchemy.Boolean, nullable=False)
 
-    api_root = relationship("ApiRoot", back_populates="collections")
-    objects = relationship("STIXObject", back_populates="collection")
+    api_root: Mapped[Optional[ApiRoot]] = relationship(back_populates="collections")
+    objects: Mapped[List["STIXObject"]] = relationship(back_populates="collection")
 
     __table_args__ = (sqlalchemy.UniqueConstraint(api_root_id, alias),)
 
@@ -146,20 +164,27 @@ class STIXObject(Base):
 
     __tablename__ = "opentaxii_stixobject"
 
-    pk = sqlalchemy.Column(GUID, primary_key=True, default=uuid.uuid4)
-    id = sqlalchemy.Column(sqlalchemy.String(100), index=True)
-    collection_id = sqlalchemy.Column(
+    pk: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
+    id: Mapped[Optional[str]] = mapped_column(sqlalchemy.String(100), index=True)
+    collection_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         GUID,
         sqlalchemy.ForeignKey("opentaxii_collection.id", ondelete="CASCADE"),
         index=True,
     )
-    type = sqlalchemy.Column(sqlalchemy.String(50), index=True)
-    spec_version = sqlalchemy.Column(sqlalchemy.String(10), index=True)  # STIX version
-    date_added = sqlalchemy.Column(UTCDateTime, index=True)
-    version = sqlalchemy.Column(UTCDateTime, index=True)
-    serialized_data = sqlalchemy.Column(sqlalchemy.JSON)
+    type: Mapped[Optional[str]] = mapped_column(sqlalchemy.String(50), index=True)
+    # STIX version
+    spec_version: Mapped[Optional[str]] = mapped_column(
+        sqlalchemy.String(10), index=True
+    )
+    date_added: Mapped[Optional[datetime.datetime]] = mapped_column(
+        UTCDateTime, index=True
+    )
+    version: Mapped[Optional[datetime.datetime]] = mapped_column(
+        UTCDateTime, index=True
+    )
+    serialized_data: Mapped[Optional[Dict[str, Any]]] = mapped_column(sqlalchemy.JSON)
 
-    collection = relationship("Collection", back_populates="objects")
+    collection: Mapped[Optional[Collection]] = relationship(back_populates="objects")
 
     __table_args__ = (
         sqlalchemy.UniqueConstraint(collection_id, id, version),

@@ -1,29 +1,31 @@
 import json
 
-from sqlalchemy import schema, types
-from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy import types
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from werkzeug.security import check_password_hash, generate_password_hash
 
 __all__ = ['Base', 'Account']
-
-Base = declarative_base()
 
 MAX_STR_LEN = 256
 TAXII1_PERMISSIONS = ('read', 'modify')
 TAXII2_PERMISSIONS = frozenset(['read', 'write'])
 
 
+class Base(DeclarativeBase):
+    """Declarative base of the account tables."""
+
+
 class Account(Base):
 
     __tablename__ = 'accounts'
 
-    id = schema.Column(types.Integer, primary_key=True)
+    id: Mapped[int] = mapped_column(types.Integer, primary_key=True)
 
-    username = schema.Column(types.String(MAX_STR_LEN), unique=True)
-    password_hash = schema.Column(types.String(MAX_STR_LEN))
+    username: Mapped[str | None] = mapped_column(types.String(MAX_STR_LEN), unique=True)
+    password_hash: Mapped[str | None] = mapped_column(types.String(MAX_STR_LEN))
 
-    is_admin = schema.Column(types.Boolean, default=False)
-    _permissions = schema.Column(types.Text, nullable=False)
+    is_admin: Mapped[bool | None] = mapped_column(types.Boolean, default=False)
+    _permissions: Mapped[str] = mapped_column(types.Text, nullable=False)
 
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)

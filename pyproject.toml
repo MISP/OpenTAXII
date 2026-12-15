@@ -35,7 +35,7 @@ dependencies = [
     "lxml>=4.3.1",
     "pyyaml>=3.11",
     "flask>=0.10.1",
-    "sqlalchemy>=1.4,<2.0",
+    "sqlalchemy>=2.1.10",
     "structlog>=18.1.0",
     "blinker>=1.4",
     "pyjwt>=1.4.0",
@@ -85,7 +85,6 @@ dev = [
     "ipdb",
     "mypy==2.4.1",
     "types-six==1.17.0.20261008",
-    "sqlalchemy-stubs==0.4",
     "types-PyYAML==6.0.12.20261206",
     "types-pytz==2026.6.0.20261206",
     "black==26.12.0",
@@ -124,8 +123,6 @@ verbose = 0
 exclude = ["tests"]
 
 [tool.mypy]
-plugins = ["sqlmypy"]
-
 ignore_missing_imports = true
 no_implicit_optional = true
 show_error_codes = true

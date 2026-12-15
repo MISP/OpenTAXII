@@ -63,9 +63,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIAuthAPI):
     def create_account(
         self, username: str, password: str, is_admin: bool = False
     ) -> AccountEntity:
-        account = Account(  # type: ignore[misc]
-            username=username, is_admin=is_admin, permissions={}
-        )
+        account = Account(username=username, is_admin=is_admin, permissions={})
         account.set_password(password)
         self.db.session.add(account)
         self.db.session.commit()
@@ -75,7 +73,7 @@ class SQLDatabaseAPI(BaseSQLDatabaseAPI, OpenTAXIIAuthAPI):
         account_id = self._get_account_id(token)
         if not account_id:
             return None
-        account = self.db.session.query(Account).get(account_id)
+        account = self.db.session.get(Account, account_id)
         if not account:
             return None
         return account_to_account_entity(account)
@@ -138,6 +136,6 @@ def account_to_account_entity(account: Account) -> AccountEntity:
     return AccountEntity(
         id=account.id,
         username=account.username,  # type: ignore[arg-type]
-        is_admin=account.is_admin,
+        is_admin=account.is_admin,  # type: ignore[arg-type]
         permissions=account.permissions,
     )
