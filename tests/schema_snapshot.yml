@@ -1,0 +1,274 @@
+accounts:
+  columns:
+    _permissions: {type: Text, nullable: false}
+    id: {type: Integer, nullable: false}
+    is_admin: {type: Boolean, nullable: true, default: false}
+    password_hash: {type: String(256), nullable: true}
+    username: {type: String(256), nullable: true}
+  primary_key: [id]
+  foreign_keys: []
+  indexes: {}
+  unique:
+  - [username]
+collection_to_content_block:
+  columns:
+    collection_id: {type: Integer, nullable: false}
+    content_block_id: {type: Integer, nullable: false}
+  primary_key: [collection_id, content_block_id]
+  foreign_keys:
+  - columns: [collection_id]
+    references: data_collections(id)
+    ondelete: CASCADE
+  - columns: [content_block_id]
+    references: content_blocks(id)
+    ondelete: CASCADE
+  indexes:
+    ix_collection_to_content_block_content_block_id:
+      columns: [content_block_id]
+      unique: false
+  unique: []
+content_blocks:
+  columns:
+    binding_id: {type: String(300), nullable: true}
+    binding_subtype: {type: String(300), nullable: true}
+    content: {type: LargeBinary, mysql: MEDIUMBLOB, nullable: false}
+    date_created: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+    id: {type: Integer, nullable: false}
+    inbox_message_id: {type: Integer, nullable: true}
+    message: {type: Text, nullable: true}
+    timestamp_label: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+  primary_key: [id]
+  foreign_keys:
+  - columns: [inbox_message_id]
+    references: inbox_messages(id)
+    ondelete: CASCADE
+    onupdate: CASCADE
+  indexes:
+    ix_content_blocks_binding_id:
+      columns: [binding_id]
+      unique: false
+    ix_content_blocks_binding_subtype:
+      columns: [binding_subtype]
+      unique: false
+    ix_content_blocks_timestamp_label:
+      columns: [timestamp_label]
+      unique: false
+  unique: []
+data_collections:
+  columns:
+    accept_all_content: {type: Boolean, nullable: true, default: false}
+    available: {type: Boolean, nullable: true, default: true}
+    bindings: {type: Text, nullable: true}
+    date_created: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+    description: {type: Text, nullable: true}
+    id: {type: Integer, nullable: false}
+    name: {type: String(300), nullable: true}
+    type: {type: String(150), nullable: true}
+    volume: {type: Integer, nullable: true, default: 0}
+  primary_key: [id]
+  foreign_keys: []
+  indexes:
+    ix_data_collections_name:
+      columns: [name]
+      unique: true
+  unique: []
+inbox_messages:
+  columns:
+    content_block_count: {type: Integer, nullable: true}
+    date_created: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+    destination_collections: {type: Text, nullable: true}
+    exclusive_begin_timestamp_label: {type: DateTime(timezone=True), nullable: true}
+    id: {type: Integer, nullable: false}
+    inclusive_end_timestamp_label: {type: DateTime(timezone=True), nullable: true}
+    message_id: {type: Text, nullable: true}
+    original_message: {type: LargeBinary, mysql: MEDIUMBLOB, nullable: false}
+    partial_count: {type: Boolean, nullable: true, default: false}
+    record_count: {type: Integer, nullable: true}
+    result_id: {type: Text, nullable: true}
+    service_id: {type: String(150), nullable: true}
+    subscription_collection_name: {type: Text, nullable: true}
+    subscription_id: {type: Text, nullable: true}
+  primary_key: [id]
+  foreign_keys:
+  - columns: [service_id]
+    references: services(id)
+    ondelete: CASCADE
+    onupdate: CASCADE
+  indexes: {}
+  unique: []
+opentaxii_api_root:
+  columns:
+    default: {type: Boolean, nullable: false}
+    description: {type: Text, nullable: true}
+    id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: false, default: uuid4()}
+    is_public: {type: Boolean, nullable: false}
+    title: {type: String(100), nullable: false}
+  primary_key: [id]
+  foreign_keys: []
+  indexes:
+    ix_opentaxii_api_root_title:
+      columns: [title]
+      unique: false
+  unique: []
+opentaxii_collection:
+  columns:
+    alias: {type: String(100), nullable: true}
+    api_root_id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: true}
+    description: {type: Text, nullable: true}
+    id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: false, default: uuid4()}
+    is_public: {type: Boolean, nullable: false}
+    is_public_write: {type: Boolean, nullable: false}
+    title: {type: String(100), nullable: false}
+  primary_key: [id]
+  foreign_keys:
+  - columns: [api_root_id]
+    references: opentaxii_api_root(id)
+    ondelete: CASCADE
+  indexes:
+    ix_opentaxii_collection_title:
+      columns: [title]
+      unique: false
+  unique:
+  - [api_root_id, alias]
+opentaxii_job:
+  columns:
+    api_root_id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: true}
+    completed_timestamp: {type: UTCDateTime, mysql: DATETIME(fsp=6), postgresql: DateTime, sqlite: DateTime, nullable: true}
+    failure_count: {type: Integer, nullable: true}
+    id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: false, default: uuid4()}
+    pending_count: {type: Integer, nullable: true}
+    request_timestamp: {type: UTCDateTime, mysql: DATETIME(fsp=6), postgresql: DateTime, sqlite: DateTime, nullable: true}
+    status: {type: 'Enum(pending, complete, name=job_status_enum)', nullable: true}
+    success_count: {type: Integer, nullable: true}
+    total_count: {type: Integer, nullable: true}
+  primary_key: [id]
+  foreign_keys:
+  - columns: [api_root_id]
+    references: opentaxii_api_root(id)
+    ondelete: CASCADE
+  indexes:
+    ix_opentaxii_job_api_root_id_id:
+      columns: [api_root_id, id]
+      unique: false
+  unique: []
+opentaxii_job_detail:
+  columns:
+    id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: false, default: uuid4()}
+    job_id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: true}
+    message: {type: Text, nullable: true}
+    status: {type: 'Enum(success, failure, pending, name=job_detail_status_enum)', nullable: true}
+    stix_id: {type: String(100), nullable: true}
+    version: {type: UTCDateTime, mysql: DATETIME(fsp=6), postgresql: DateTime, sqlite: DateTime, nullable: true}
+  primary_key: [id]
+  foreign_keys:
+  - columns: [job_id]
+    references: opentaxii_job(id)
+    ondelete: CASCADE
+  indexes:
+    ix_opentaxii_job_detail_job_id:
+      columns: [job_id]
+      unique: false
+    ix_opentaxii_job_detail_stix_id:
+      columns: [stix_id]
+      unique: false
+  unique: []
+opentaxii_stixobject:
+  columns:
+    collection_id: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: true}
+    date_added: {type: UTCDateTime, mysql: DATETIME(fsp=6), postgresql: DateTime, sqlite: DateTime, nullable: true}
+    id: {type: String(100), nullable: true}
+    pk: {type: GUID, mysql: CHAR(32), postgresql: UUID, sqlite: CHAR(32), nullable: false, default: uuid4()}
+    serialized_data: {type: JSON, nullable: true}
+    spec_version: {type: String(10), nullable: true}
+    type: {type: String(50), nullable: true}
+    version: {type: UTCDateTime, mysql: DATETIME(fsp=6), postgresql: DateTime, sqlite: DateTime, nullable: true}
+  primary_key: [pk]
+  foreign_keys:
+  - columns: [collection_id]
+    references: opentaxii_collection(id)
+    ondelete: CASCADE
+  indexes:
+    ix_opentaxii_stixobject_col_date_added_id:
+      columns: [collection_id, date_added, id]
+      unique: false
+    ix_opentaxii_stixobject_collection_id:
+      columns: [collection_id]
+      unique: false
+    ix_opentaxii_stixobject_date_added:
+      columns: [date_added]
+      unique: false
+    ix_opentaxii_stixobject_id:
+      columns: [id]
+      unique: false
+    ix_opentaxii_stixobject_spec_version:
+      columns: [spec_version]
+      unique: false
+    ix_opentaxii_stixobject_type:
+      columns: [type]
+      unique: false
+    ix_opentaxii_stixobject_version:
+      columns: [version]
+      unique: false
+  unique:
+  - [collection_id, id, version]
+result_sets:
+  columns:
+    begin_time: {type: DateTime(timezone=True), nullable: true}
+    bindings: {type: Text, nullable: true}
+    collection_id: {type: Integer, nullable: true}
+    date_created: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+    end_time: {type: DateTime(timezone=True), nullable: true}
+    id: {type: String(150), nullable: false}
+  primary_key: [id]
+  foreign_keys:
+  - columns: [collection_id]
+    references: data_collections(id)
+    ondelete: CASCADE
+    onupdate: CASCADE
+  indexes: {}
+  unique: []
+service_to_collection:
+  columns:
+    collection_id: {type: Integer, nullable: false}
+    service_id: {type: String(150), nullable: false}
+  primary_key: [service_id, collection_id]
+  foreign_keys:
+  - columns: [collection_id]
+    references: data_collections(id)
+    ondelete: CASCADE
+  - columns: [service_id]
+    references: services(id)
+    ondelete: CASCADE
+  indexes: {}
+  unique: []
+services:
+  columns:
+    _properties: {type: Text, nullable: false}
+    date_created: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+    date_updated: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+    id: {type: String(150), nullable: false}
+    type: {type: String(150), nullable: true}
+  primary_key: [id]
+  foreign_keys: []
+  indexes: {}
+  unique: []
+subscriptions:
+  columns:
+    collection_id: {type: Integer, nullable: true}
+    date_created: {type: DateTime(timezone=True), nullable: true, default: get_utc_now()}
+    id: {type: String(150), nullable: false}
+    params: {type: Text, nullable: true}
+    service_id: {type: String(150), nullable: true}
+    status: {type: String(150), nullable: true}
+  primary_key: [id]
+  foreign_keys:
+  - columns: [collection_id]
+    references: data_collections(id)
+    ondelete: CASCADE
+    onupdate: CASCADE
+  - columns: [service_id]
+    references: services(id)
+    ondelete: CASCADE
+    onupdate: CASCADE
+  indexes: {}
+  unique: []
