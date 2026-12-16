@@ -11,13 +11,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      # Temporary: misp-libtaxii 1.3.0 is not on PyPI yet, and pip ignores
-      # [tool.uv.sources]: build it from MISP master, and PIP_FIND_LINKS
-      # shows it to pip. Remove this step once it is on PyPI.
-      - name: Build misp-libtaxii from MISP master
-        run: |
-          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" git+https://github.com/MISP/libtaxii@master
-          echo "PIP_FIND_LINKS=$RUNNER_TEMP/wheels" >> "$GITHUB_ENV"
       - name: Install deps
         run: |
           python -m pip install --upgrade pip

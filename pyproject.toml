@@ -108,13 +108,6 @@ feed-round-trip = [
     "trustme>=1.2.1",
 ]
 
-# Temporary: misp-libtaxii 1.3.0 and misp-cabby 1.1.0 are not on PyPI yet, so
-# uv takes them from MISP master. Remove this table, and run `uv lock`, once
-# they are.
-[tool.uv.sources]
-misp-libtaxii = { git = "https://github.com/MISP/libtaxii", branch = "master" }
-misp-cabby = { git = "https://github.com/MISP/cabby", branch = "master" }
-
 [tool.setuptools.dynamic]
 version = {attr = "opentaxii._version.__version__"}
 
