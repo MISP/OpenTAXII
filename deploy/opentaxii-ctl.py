@@ -2249,11 +2249,11 @@ class Output:
     def emit(self, level, color, message):
         """Terminal (stderr) and log file."""
         message = self.redact(message)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
         if self.log_stream:
-            self.log_stream.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {level:<5} "
-                                  f"[{self.step_name}] {message}\n")
+            self.log_stream.write(f"{timestamp} {level:<5} [{self.step_name}] {message}\n")
             self.log_stream.flush()
-        print(f"{color}{time.strftime('%H:%M:%S')} {level:<5}{C_OFF} {message}", file=sys.stderr, flush=True)
+        print(f"{color}{timestamp} {level:<5}{C_OFF} {message}", file=sys.stderr, flush=True)
 
     def info(self, message):
         self.emit("INFO", "", message)
