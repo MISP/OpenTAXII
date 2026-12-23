@@ -108,12 +108,13 @@ redact_stream() {
 
 # _emit LEVEL COLOR MESSAGE: terminal (stderr) and log file.
 _emit() {
-    local level=$1 color=$2 msg
+    local level=$1 color=$2 msg timestamp
     msg=$(redact "$3")
+    printf -v timestamp '%(%F %T)T' -1
     if [[ -n $LOG ]]; then
-        printf '%(%F %T)T %-5s [%s] %s\n' -1 "$level" "$STEP" "$msg" >>"$LOG"
+        printf '%s %-5s [%s] %s\n' "$timestamp" "$level" "$STEP" "$msg" >>"$LOG"
     fi
-    printf '%s%(%T)T %-5s%s %s\n' "$color" -1 "$level" "$C_OFF" "$msg" >&2
+    printf '%s%s %-5s%s %s\n' "$color" "$timestamp" "$level" "$C_OFF" "$msg" >&2
 }
 
 info() { _emit INFO "" "$*"; }
